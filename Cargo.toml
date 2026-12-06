@@ -1,0 +1,18 @@
+[package]
+name = "fin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# On macOS, bundled SQLCipher uses CommonCrypto unless OPENSSL_DIR is set; don't set it.
+rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher", "hooks"] }
+security-framework = "3.7.0"
+serde_json = "1.0.154"
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
