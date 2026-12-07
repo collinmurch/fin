@@ -1,10 +1,8 @@
-use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::error::{Error, Result};
-
-pub const MARKER: &str = "fin.toml";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Env {
@@ -18,7 +16,7 @@ impl Env {
             "sandbox" => Ok(Env::Sandbox),
             "production" => Ok(Env::Production),
             _ => Err(Error::msg(format!(
-                "environment must be sandbox or production, not '{s}'"
+                "env must be sandbox or production, not '{s}'"
             ))),
         }
     }
@@ -44,123 +42,132 @@ impl fmt::Display for Env {
     }
 }
 
-/// The folder that holds fin.toml, the gitignored .env, and data/<env>.db.
-pub struct Home {
-    pub dir: PathBuf,
+/// What ~/.config/fin/config.toml says: the finance folder, which Plaid environment, and how
+/// long one Touch ID keeps fin unlocked.
+pub struct Config {
+    pub home: PathBuf,
     pub env: Env,
+    pub session: Duration,
 }
 
-impl Home {
-    /// FIN_HOME if set, else the nearest folder at or above the current directory
-    /// that has a fin.toml. `env` overrides the one in fin.toml.
-    pub fn find(env: Option<Env>) -> Result<Home> {
-        let dir = locate()?.ok_or_else(|| {
-            Error::msg(format!(
-                "no {MARKER} here or in any parent folder; cd into your finance folder, \
-                 or run `fin init` to start one here"
-            ))
-        })?;
-        Home::open(dir, env)
+const DEFAULT_SESSION: Duration = Duration::from_secs(3600);
+
+impl Config {
+    pub fn path() -> Result<PathBuf> {
+        let user_home = std::env::var_os("HOME").ok_or_else(|| Error::msg("HOME is not set"))?;
+        Ok(Path::new(&user_home).join(".config/fin/config.toml"))
     }
 
-    /// For `fin init`: the existing home if there is one, else a new fin.toml in the
-    /// current directory.
-    pub fn find_or_create(env: Option<Env>) -> Result<Home> {
-        if let Some(dir) = locate()? {
-            return Home::open(dir, env);
+    pub fn load() -> Result<Config> {
+        let path = Config::path()?;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::msg(format!(
+                    "no {}; run `fin init` in the folder that should hold your finances",
+                    path.display()
+                )));
+            }
+            Err(e) => return Err(Error::msg(format!("{}: {e}", path.display()))),
+        };
+        Config::parse(&text).map_err(|e| Error::msg(format!("{}: {e}", path.display())))
+    }
+
+    /// For `fin init`: the saved config, or a new one pointing at the current folder.
+    pub fn load_or_create() -> Result<Config> {
+        let path = Config::path()?;
+        if path.exists() {
+            return Config::load();
         }
-        let dir = std::env::current_dir()?;
-        let env = env.unwrap_or(Env::Production);
-        std::fs::write(dir.join(MARKER), format!("env = \"{env}\"\n"))?;
-        println!("Created {}.", dir.join(MARKER).display());
-        Ok(Home { dir, env })
+        let config = Config {
+            home: std::env::current_dir()?,
+            env: Env::Production,
+            session: DEFAULT_SESSION,
+        };
+        std::fs::create_dir_all(path.parent().expect("config path has a parent"))?;
+        std::fs::write(&path, config.to_text())?;
+        println!(
+            "Saved {} as your finance folder in {}.",
+            config.home.display(),
+            path.display()
+        );
+        Ok(config)
     }
 
-    fn open(dir: PathBuf, env: Option<Env>) -> Result<Home> {
-        let path = dir.join(MARKER);
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| Error::msg(format!("{}: {e}", path.display())))?;
-        let from_file =
-            parse_marker(&text).map_err(|e| Error::msg(format!("{}: {e}", path.display())))?;
-        Ok(Home {
-            env: env.unwrap_or(from_file),
-            dir,
-        })
+    /// Where the running session listens; one per environment, since each has its own key.
+    pub fn session_socket(&self) -> Result<PathBuf> {
+        Ok(Config::path()?.with_file_name(format!("session.{}.sock", self.env)))
     }
 
     pub fn db_path(&self) -> PathBuf {
-        self.dir
+        self.home
             .join("data")
             .join(format!("{}.db", self.env.name()))
     }
 
-    /// Plaid keys for `fin init`, from the process environment or the home's .env. The
-    /// secret differs per environment, so PLAID_SECRET_<ENV> wins over PLAID_SECRET.
-    pub fn plaid_keys(&self) -> Option<(String, String)> {
-        let file = read_env_file(&self.dir.join(".env"));
-        let get = |k: &str| {
-            std::env::var(k)
-                .ok()
-                .or_else(|| file.get(k).cloned())
-                .filter(|v| !v.is_empty())
-        };
-        let id = get("PLAID_CLIENT_ID")?;
-        let secret = get(&format!("PLAID_SECRET_{}", self.env.name().to_uppercase()))
-            .or_else(|| get("PLAID_SECRET"))?;
-        Some((id, secret))
+    fn to_text(&self) -> String {
+        format!(
+            "home = \"{}\"\nenv = \"{}\"\nsession = \"{}\"\n",
+            self.home.display(),
+            self.env,
+            duration_text(self.session)
+        )
+    }
+
+    /// Only known keys are accepted, so a typo can't silently pick the wrong database.
+    fn parse(text: &str) -> Result<Config> {
+        let (mut home, mut env, mut session) = (None, Env::Production, DEFAULT_SESSION);
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (key, value) = line
+                .split_once('=')
+                .map(|(k, v)| (k.trim(), v.trim().trim_matches('"')))
+                .ok_or_else(|| Error::msg(format!("unexpected line '{line}'")))?;
+            match key {
+                "home" => home = Some(PathBuf::from(value)),
+                "env" => env = Env::parse(value)?,
+                "session" => session = parse_duration(value)?,
+                _ => return Err(Error::msg(format!("unknown setting '{key}'"))),
+            }
+        }
+        let home = home.ok_or_else(|| Error::msg("missing home = \"/path/to/finance\""))?;
+        if !home.is_absolute() {
+            return Err(Error::msg("home must be an absolute path"));
+        }
+        Ok(Config { home, env, session })
     }
 }
 
-fn locate() -> Result<Option<PathBuf>> {
-    if let Some(dir) = std::env::var_os("FIN_HOME").filter(|v| !v.is_empty()) {
-        let dir = PathBuf::from(dir);
-        if !dir.join(MARKER).is_file() {
-            return Err(Error::msg(format!(
-                "FIN_HOME is {} but it has no {MARKER}",
-                dir.display()
-            )));
-        }
-        return Ok(Some(dir));
-    }
-    Ok(search_up(&std::env::current_dir()?))
-}
-
-fn search_up(start: &Path) -> Option<PathBuf> {
-    start
-        .ancestors()
-        .find(|d| d.join(MARKER).is_file())
-        .map(Path::to_path_buf)
-}
-
-/// fin.toml holds one setting, `env = "production"` or `"sandbox"`. Anything else is
-/// rejected so a typo can't silently pick the wrong database.
-fn parse_marker(text: &str) -> Result<Env> {
-    let mut env = None;
-    for line in text.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        match line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
-            Some(("env", v)) => env = Some(Env::parse(v.trim_matches('"'))?),
-            _ => return Err(Error::msg(format!("unexpected line '{line}'"))),
-        }
-    }
-    env.ok_or_else(|| Error::msg("missing env = \"production\" (or \"sandbox\")"))
-}
-
-fn read_env_file(path: &Path) -> HashMap<String, String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return HashMap::new();
+/// "30m", "1h", "8h"; "0" means every command asks for Touch ID.
+fn parse_duration(s: &str) -> Result<Duration> {
+    let bad = || {
+        Error::msg(format!(
+            "session must look like \"30m\" or \"1h\", not '{s}'"
+        ))
     };
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| {
-            let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
-            (k.trim().to_owned(), v.to_owned())
-        })
-        .collect()
+    if s == "0" {
+        return Ok(Duration::ZERO);
+    }
+    let (n, unit) = s.split_at(s.len().saturating_sub(1));
+    let n: u64 = n.parse().map_err(|_| bad())?;
+    let secs = match unit {
+        "s" => n,
+        "m" => n * 60,
+        "h" => n * 3600,
+        _ => return Err(bad()),
+    };
+    Ok(Duration::from_secs(secs))
+}
+
+pub fn duration_text(d: Duration) -> String {
+    match d.as_secs() {
+        0 => "0".into(),
+        s if s % 3600 == 0 => format!("{}h", s / 3600),
+        s if s % 60 == 0 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
 }
 
 #[cfg(test)]
@@ -168,25 +175,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn marker_parses_env_and_rejects_anything_else() {
+    fn config_needs_an_absolute_home_and_rejects_unknown_settings() {
+        let c = Config::parse("# mine\nhome = \"/x/finance\"\nenv = \"sandbox\"\n").unwrap();
+        assert_eq!((c.home, c.env), (PathBuf::from("/x/finance"), Env::Sandbox));
+        let c = Config::parse("home=/x/finance").unwrap();
+        assert_eq!(c.env, Env::Production);
+        assert_eq!(c.session, Duration::from_secs(3600));
+        let c2 = Config::parse("home = \"/x\"\nsession = \"90m\"").unwrap();
+        assert_eq!(c2.session, Duration::from_secs(5400));
+        assert_eq!(duration_text(c2.session), "90m");
         assert_eq!(
-            parse_marker("# mine\nenv = \"sandbox\"\n").unwrap(),
-            Env::Sandbox
+            Config::parse("home=/x\nsession=0").unwrap().session,
+            Duration::ZERO
         );
-        assert_eq!(parse_marker("env=production").unwrap(), Env::Production);
-        assert!(parse_marker("").is_err());
-        assert!(parse_marker("env = \"prod\"").is_err());
-        assert!(parse_marker("env = \"production\"\nenvv = \"sandbox\"").is_err());
-    }
-
-    #[test]
-    fn search_finds_the_nearest_marker_above() {
-        let root = std::env::temp_dir().join(format!("fin-home-{}", std::process::id()));
-        let deep = root.join("finance/notes/2026");
-        std::fs::create_dir_all(&deep).unwrap();
-        assert_eq!(search_up(&deep), None);
-        std::fs::write(root.join("finance").join(MARKER), "env = \"production\"").unwrap();
-        assert_eq!(search_up(&deep), Some(root.join("finance")));
-        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(c.db_path(), PathBuf::from("/x/finance/data/production.db"));
+        for bad in [
+            "",
+            "home = \"finance\"",
+            "home = \"/x\"\nenv = \"prod\"",
+            "home = \"/x\"\nhomee = \"/y\"",
+            "home = \"/x\"\nsession = \"1 hour\"",
+            "home = \"/x\"\nsession = \"h\"",
+        ] {
+            assert!(Config::parse(bad).is_err(), "accepted: {bad}");
+        }
+        let round = Config::parse(&c.to_text()).unwrap();
+        assert_eq!((round.home, round.session), (c.home, c.session));
     }
 }

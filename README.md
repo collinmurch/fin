@@ -1,153 +1,154 @@
 # fin
 
 fin copies your bank, card, and investment accounts from [Plaid](https://plaid.com) into an
-encrypted database on your Mac, so you can ask questions of your money with SQL, or have an AI
-agent do it for you.
+encrypted database on your Mac. Then you, or an AI agent, can ask it questions with SQL.
 
 ```
-fin sync        # pull the latest transactions and balances
-fin balances    # what every account holds right now
+fin sync
+fin balances
 fin sql "select date, name, flow from v_transactions where date >= '2026-11-01'"
 ```
 
-It's a single program with no services to run. Your data stays on your machine, encrypted, and
-the only network traffic is between fin and Plaid. It runs on macOS only, because it keeps its
-encryption key in the macOS Keychain.
-
-## How it's organized
-
-fin keeps everything in one folder of your choosing, which we'll call your finance folder. It's
-marked by a small `fin.toml` file, the way a git repository is marked by `.git`. Run fin from
-anywhere inside that folder and it finds its database:
-
-```
-finance/
-├── fin.toml               # marks the folder; says which Plaid environment to use
-└── data/production.db     # your accounts and transactions, encrypted
-```
-
-The folder is yours. A good habit is to make it a private git repository and keep your own notes
-about your money next to the data. The database is encrypted, so it's safe to commit too; see
-[Backing up](#backing-up).
+Your data stays on your Mac, and the only thing fin talks to is Plaid. It needs macOS, because it
+keeps its key in the Keychain.
 
 ## Setup
 
-You need a Plaid account with Production access and the Rust toolchain.
-
-1. **Get Plaid access.** Sign up at [dashboard.plaid.com](https://dashboard.plaid.com) and request
-   Production access for the Transactions product. Banks that make you log in on their own website
-   (Chase, Bank of America, Wells Fargo, Schwab, and others) also need the forms in the dashboard's
-   compliance center: app display info, company info, the service agreement, and the security
-   questionnaire. Most banks are turned on within hours of finishing them.
-
-2. **Install Rust** from [rustup.rs](https://rustup.rs) if `cargo` isn't already on your PATH.
-
-3. **Install fin.** From a clone of this repository:
-
+1. **Get Plaid access.** Sign up at [dashboard.plaid.com](https://dashboard.plaid.com) and ask for
+   Production access to Transactions. Some banks, such as Chase, Bank of America, and Schwab, also
+   need the forms in the dashboard's compliance center.
+2. **Install fin.** With [Rust](https://rustup.rs) installed, run this from a clone of this repo:
    ```
    cargo install --locked --path .
+   codesign --force --options runtime --sign fin ~/.cargo/bin/fin
    ```
+   Signing lets macOS recognize fin after each update, so its Keychain doesn't ask for your
+   password again. `--sign` takes any code-signing certificate you have (`security find-identity
+   -p codesigning` lists them; an Xcode "Apple Development" one works). If you have none, make one
+   named `fin` once: in Keychain Access, choose Certificate Assistant > Create a Certificate, and
+   pick Self-Signed Root and Code Signing. Without one, skip `codesign`; fin works, but asks for
+   your password after updates.
+3. **Make a folder for your finances and run `fin init` in it.** It asks for your Plaid keys, sets
+   up the encrypted database, and saves the folder in `~/.config/fin/config.toml`. If you sign fin
+   only after this, or with a different certificate, and it asks for your password after Touch ID,
+   run `fin init` again once: it remakes the Keychain item so it belongs to the signed fin.
+4. **Link each bank with `fin link`.** It opens your browser to log in. Run it once per bank login.
+5. **Run `fin sync`.** A new bank can take a while to load two years of history; if sync says so,
+   run it again later.
 
-   This puts `fin` in `~/.cargo/bin`, which rustup already added to your PATH. Run the same
-   command again to update.
+After that, fin works from any folder. To move your finances, move the folder and change `home`
+in the config.
 
-4. **Make your finance folder** and put your Plaid keys in a file named `.env` inside it. The keys
-   are on the dashboard's [Keys page](https://dashboard.plaid.com/developers/keys).
-
-   ```
-   PLAID_CLIENT_ID=...
-   PLAID_SECRET=...
-   ```
-
-5. **Run `fin init`** in that folder. It creates `fin.toml` and the encrypted database, puts the
-   database's key in your login Keychain, and moves your Plaid keys into the database. You can
-   delete `.env` afterwards.
-
-6. **Link each bank with `fin link`.** It opens Plaid in your browser. Pick the bank, log in, and
-   select every account you want. Do this once per bank login, not once per account.
-
-7. **Run `fin sync`.** Plaid can take a while to gather two years of history for a newly linked
-   bank. If sync says history is still loading, run it again later.
-
-## Day to day
+## Commands
 
 | Command | What it does |
 |---|---|
-| `fin sync` | Pull new and changed transactions, and today's balances, from every bank |
-| `fin balances` | The latest balance of every account |
-| `fin items` | Your linked banks, when each last synced, and any errors |
-| `fin sql "..."` | Run a read-only query; add `--json` for full values, or pipe the query in |
-| `fin schema` | Show the tables and views |
-| `fin link --update <item_id>` | Log in to a bank again when `fin sync` says it needs it |
-| `fin unlink <item_id>` | Disconnect a bank and stop paying for it; its history stays |
+| `fin sync` | Get new transactions and today's balances |
+| `fin balances` | Show what each account holds |
+| `fin items` | Show your linked banks and any problems |
+| `fin sql "..."` | Run a read-only query (`--json` for full values) |
+| `fin schema` | Show the tables |
+| `fin rules` | Show the rules that categorize transactions |
+| `fin notes` | Show your notes |
+| `fin link --update <item_id>` | Log back in to a bank when sync asks you to |
+| `fin unlink <item_id>` | Disconnect a bank; its history stays |
+| `fin unlock` / `fin lock` | Start or end a Touch ID session (see below) |
 
-Plaid bills per linked bank per month, so unlink banks you no longer use. Linking the same bank
-twice costs twice.
+Plaid charges per linked bank per month, so unlink banks you stop using.
+
+## Touch ID
+
+fin asks for Touch ID (or your Mac's password) before it opens the database, then stays unlocked
+for an hour, so later commands don't ask. Set `session` in the config to change that: `"8h"`, or
+`"0"` to ask every time. `fin lock` ends it early.
+
+### Using fin from an AI agent's sandbox
+
+A sandbox can't show Touch ID, so run `fin unlock` in a terminal first; the agent's fin then uses
+that session. fin gives the key only to a program signed like itself, and never prints it.
+
+The sandbox has to allow fin's socket. For Claude Code, add this to `.claude/settings.json` in
+your finance folder (or `~/.claude/settings.json`), with your own home folder in the path:
+
+```json
+{
+  "sandbox": {
+    "network": {
+      "allowUnixSockets": ["/Users/you/.config/fin/session.production.sock"]
+    }
+  }
+}
+```
 
 ## Reading the data
 
-| Table or view | What's in it |
-|---|---|
-| `items` | One row per linked bank login, with its sync state and any error |
-| `accounts` | Each account: name, last four digits, type, and subtype |
-| `balances` | One balance per account per day you synced |
-| `transactions` | Every transaction; `raw` holds Plaid's full record as JSON |
-| `v_transactions` | Transactions with the bank, account, and payee filled in, and `flow` |
-| `v_latest_balances` | The newest balance of every account |
+Start with `v_transactions` and `v_latest_balances`. Watch for these:
 
-A few things trip people up:
+- In `v_transactions`, `flow` is positive for money in and negative for money out, and `category`
+  says what each transaction is (see below).
+- A card's balance is what you owe.
+- Pending transactions get replaced when they post, so leave them out of totals.
+- Money moved between your own accounts shows up twice, once leaving and once arriving. fin pairs
+  the two sides: their category is `transfer`, `transfer_account` names the other account, and
+  `v_transfers` lists every pair. Leave both sides out of income and spending. The pairing is a
+  best guess from amounts, dates, and Plaid's categories, and a payment to a card fin can't see
+  has no pair.
+- Plaid's categories are guesses, and often wrong when money moves between people. A friend paying
+  you back looks like income. Rules and notes fix that.
 
-- **Signs.** In `transactions.amount`, positive means money left the account, which is Plaid's
-  convention. `v_transactions.flow` flips it so money coming in is positive.
-- **Cards and loans.** Their balance is what you owe, as a positive number.
-- **Investments.** You get balances for brokerage and retirement accounts, but not holdings or
-  trades.
-- **Pending transactions** are later replaced by their posted versions. Leave them out of
-  historical totals.
-- **Plaid's categories are guesses.** They're usually right for shops and restaurants and often
-  wrong for money moving between people and accounts. A transfer from checking to savings shows
-  up twice, once out and once in. A check that pays your rent comes through as a transfer. A
-  friend paying you back comes through as income.
+## Categories and rules
 
-## Backing up
+A transaction's category comes from the first of these that applies: a note on it, a rule, a
+transfer between your own accounts, or Plaid's guess.
 
-Everything fin knows is in `data/production.db`, so backing up the finance folder backs up fin.
-The file is useless without its key, which lives only in your login Keychain. If you keep a copy
-of the database anywhere else, keep a copy of the key too, or that backup can never be opened.
-To print the key and save it in your password manager:
+A rule categorizes every transaction that matches a condition, including ones that haven't
+happened yet. The condition is SQL over the columns of `v_transactions`:
+
+```
+fin rule add rent \
+  "(payee like 'Check #%' and flow = -2400) or (payee like '%Zelle%Sam%' and flow = 1200)" \
+  --note "Rent; the Zelle is Sam's half"
+```
+
+Try a condition first with `fin sql "select * from v_transactions where <condition>"`. If two
+rules match the same transaction, the older one wins.
+
+## Notes
+
+Plaid knows what happened, but not why. Notes are where you write the why:
+
+```
+fin note add --category trip "Ski weekend; my brother paid me back for the cabin" <id> <id> <id>
+fin notes
+fin note show 1
+```
+
+A note on one transaction explains it. A note on several groups them, such as a trip or a split
+bill, and `fin notes` shows their total. A note's category outranks any rule. A note with `--from`
+and `--to` dates and no transactions describes a stretch of time. Notes appear next to their
+transactions in `v_transactions`, and `fin help` lists the rest of the note commands.
+
+## Security and backups
+
+Everything, including your notes, is in `data/production.db` inside your folder, encrypted with
+a key kept in your Keychain. Only fin can read the key without asking for your password. Your
+Plaid keys and bank logins are stored inside the encrypted database, and `fin sql` can't read
+them.
+
+Back up the folder to keep your history; Plaid only keeps about two years. A backup is useless
+without the key, so save the key in your password manager too:
 
 ```
 security find-generic-password -s finance -a db.production -w
 ```
 
-Plaid only goes back about two years. Once you've used fin for longer than that, your database is
-the only copy of your older history, so it's worth backing up.
+## Trying it out
 
-## Security
-
-- **Encryption.** The database is a [SQLCipher](https://www.zetetic.net/sqlcipher/) file,
-  encrypted with AES-256 under a random 256-bit key.
-- **The key** lives in your login Keychain. Only the `fin` program can read it without asking.
-  Anything else, including the `security` command above, needs your password. After you install a
-  new version of fin, macOS asks once more; choose Always Allow.
-- **Plaid credentials.** Your Plaid keys and each bank's access token are stored inside the
-  encrypted database. `fin sql` opens the database read-only and refuses to read them, so it's
-  safe to hand to an AI agent.
-
-## Trying it without a real bank
-
-Plaid's sandbox has fake banks. Add your sandbox secret to `.env` as `PLAID_SECRET_SANDBOX`, then
-put `--env sandbox` before any command. Sandbox has its own database, `data/sandbox.db`.
-
-```
-fin --env sandbox init
-fin --env sandbox sandbox-link
-fin --env sandbox sync
-```
-
-`fin --env sandbox link` also works; log in with `user_good` and `pass_good`.
+Set `env = "sandbox"` in the config and run `fin init` to use Plaid's test banks, with their own
+database and keys. Log in with `user_good` and `pass_good`. Set it back to `"production"` when
+you're done.
 
 ## Development
 
-`cargo test` runs the tests, which use temporary databases and never touch the network.
-`cargo test -- --include-ignored` also checks that fin can reach Plaid's sandbox.
+`cargo test` runs the tests. `cargo test -- --include-ignored` also checks the connection to
+Plaid.

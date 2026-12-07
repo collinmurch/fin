@@ -1,7 +1,7 @@
 use std::io::{self, BufWriter, Write};
 
 use rusqlite::types::Value as Sql;
-use rusqlite::{Connection, params_from_iter};
+use rusqlite::{Connection, ToSql};
 use serde_json::{Map, Value};
 
 use crate::error::Result;
@@ -11,14 +11,12 @@ pub struct Rows {
     pub rows: Vec<Vec<Sql>>,
 }
 
-pub fn query(conn: &Connection, sql: &str, args: &[&str]) -> Result<Rows> {
+pub fn query(conn: &Connection, sql: &str, args: &[&dyn ToSql]) -> Result<Rows> {
     let mut stmt = conn.prepare(sql)?;
     let columns: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     let n = columns.len();
     let rows = stmt
-        .query_map(params_from_iter(args), |r| {
-            (0..n).map(|i| r.get::<_, Sql>(i)).collect()
-        })?
+        .query_map(args, |r| (0..n).map(|i| r.get::<_, Sql>(i)).collect())?
         .collect::<rusqlite::Result<_>>()?;
     Ok(Rows { columns, rows })
 }

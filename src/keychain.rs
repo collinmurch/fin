@@ -1,7 +1,8 @@
 //! The database key lives in the macOS login Keychain, one item per environment.
-//! The item's ACL trusts the binary that created it, so other programs (including the
-//! `security` CLI) trigger a password prompt. A rebuilt binary has a new code hash, so the
-//! first run after a rebuild prompts once; "Always Allow" restores silent access.
+//! The item's ACL and partition list trust the binary that created it, by its code signature,
+//! and other programs (including the `security` CLI) get a password prompt. "Always Allow" on
+//! that prompt doesn't reliably stick for a binary signed differently from the creator, so
+//! `fin init` recreates the item from the running fin (see `reclaim`).
 
 use security_framework::passwords;
 use security_framework::random::SecRandom;
@@ -30,11 +31,9 @@ impl Key {
         Ok(Key(hex))
     }
 
-    fn from_hex(hex: Vec<u8>) -> Result<Key> {
+    pub fn from_hex(hex: Vec<u8>) -> Result<Key> {
         if hex.len() != 64 || !hex.iter().all(u8::is_ascii_hexdigit) {
-            return Err(Error::msg(
-                "the Keychain item is not a 64-character hex key",
-            ));
+            return Err(Error::msg("the database key is not 64 hex characters"));
         }
         Ok(Key(hex))
     }
@@ -60,12 +59,37 @@ pub fn account(env: Env) -> String {
     format!("db.{}", env.name())
 }
 
+/// The copy `reclaim` keeps while it replaces the item, so the key is never only in memory.
+fn moving(env: Env) -> String {
+    format!("{}.moving", account(env))
+}
+
 pub fn load(env: Env) -> Result<Option<Key>> {
-    match passwords::get_generic_password(SERVICE, &account(env)) {
+    match get(&account(env))? {
+        None => get(&moving(env)),
+        found => Ok(found),
+    }
+}
+
+fn get(account: &str) -> Result<Option<Key>> {
+    match passwords::get_generic_password(SERVICE, account) {
         Ok(bytes) => Key::from_hex(bytes).map(Some),
         Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
         Err(e) => Err(Error::msg(format!("Keychain: {e}"))),
     }
+}
+
+/// Recreates the item so the running fin is its creator and later reads don't ask for the
+/// password. Only for a key that just opened the database.
+pub fn reclaim(env: Env, key: &Key) -> Result<()> {
+    let keychain = |e: security_framework::base::Error| Error::msg(format!("Keychain: {e}"));
+    passwords::set_generic_password(SERVICE, &moving(env), &key.0).map_err(keychain)?;
+    match passwords::delete_generic_password(SERVICE, &account(env)) {
+        Err(e) if e.code() != ERR_SEC_ITEM_NOT_FOUND => return Err(keychain(e)),
+        _ => {}
+    }
+    store(env, key)?;
+    passwords::delete_generic_password(SERVICE, &moving(env)).map_err(keychain)
 }
 
 pub fn store(env: Env, key: &Key) -> Result<()> {

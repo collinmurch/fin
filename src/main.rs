@@ -3,23 +3,28 @@ mod db;
 mod error;
 mod keychain;
 mod link;
+mod notes;
 mod output;
 mod plaid;
+mod rules;
+mod session;
 mod sync;
+mod touchid;
+mod transfers;
 
 use std::io::Read;
 use std::process::ExitCode;
 
 use rusqlite::Connection;
 
-use config::{Env, Home};
+use config::{Config, Env};
 use error::{Error, Result};
 use plaid::Plaid;
 
 const USAGE: &str = "\
-usage: fin [--env sandbox|production] <command>
+usage: fin <command>
 
-  init                            create fin.toml and the encrypted database; store Plaid keys from .env
+  init                            make this folder your finance folder: the database and Plaid keys
   link [--update ITEM_ID]         connect an institution in the browser, or repair one
   sandbox-link [--institution ID] create a test item without the browser (sandbox only)
   sync                            pull accounts, balances, and transactions for every item
@@ -28,9 +33,19 @@ usage: fin [--env sandbox|production] <command>
   sql [--json] [QUERY]            run one read-only query (QUERY from stdin if omitted)
   schema                          print the tables and views
   unlink ITEM_ID                  remove an item at Plaid; its history stays
+  unlock                          ask for Touch ID now, so commands that can't show it can run
+  lock                            end the session before its time is up
 
-fin works in the nearest folder at or above the current one that has a fin.toml (or in
-FIN_HOME). fin.toml names the environment; --env overrides it for one command.";
+Every transaction has a category in v_transactions: a note's, else a rule's, else
+`transfer` for money between your own accounts, else Plaid's.
+{rules}
+
+Notes record what Plaid can't know. They show up in v_transactions and v_notes.
+{notes}
+
+~/.config/fin/config.toml says where your finance folder is (`home`), which Plaid
+environment to use (`env`, production or sandbox), and how long one Touch ID keeps fin
+unlocked (`session`, such as \"1h\"; \"0\" asks every time). `fin init` writes it.";
 
 const REAUTH_CODES: &[&str] = &[
     "ITEM_LOGIN_REQUIRED",
@@ -51,88 +66,79 @@ fn main() -> ExitCode {
     }
 }
 
+fn help() -> String {
+    USAGE
+        .replace("{rules}", rules::USAGE)
+        .replace("{notes}", notes::USAGE)
+}
+
 fn usage() -> Result<ExitCode> {
-    eprintln!("{USAGE}");
+    eprintln!("{}", help());
     Ok(ExitCode::from(2))
 }
 
 fn run(args: Vec<String>) -> Result<ExitCode> {
-    let mut env_name = None;
-    let mut rest = Vec::new();
-    let mut it = args.into_iter();
-    while let Some(a) = it.next() {
-        if a == "--env" {
-            env_name = Some(it.next().ok_or_else(|| Error::msg("--env needs a value"))?);
-        } else if let Some(v) = a.strip_prefix("--env=") {
-            env_name = Some(v.to_owned());
-        } else {
-            rest.push(a);
-        }
-    }
-    let env = env_name.as_deref().map(Env::parse).transpose()?;
-    let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
-    let home = || Home::find(env);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let cfg = Config::load;
 
-    match rest.as_slice() {
-        ["init"] => init(&Home::find_or_create(env)?),
+    match args.as_slice() {
+        ["init"] => init(&Config::load_or_create()?),
         ["help" | "-h" | "--help"] => {
-            println!("{USAGE}");
+            println!("{}", help());
             Ok(ExitCode::SUCCESS)
         }
-        ["link"] => link(&home()?, None),
-        ["link", "--update", id] => link(&home()?, Some(id)),
-        ["sandbox-link"] => sandbox_link(&home()?, SANDBOX_INSTITUTION),
-        ["sandbox-link", "--institution", id] => sandbox_link(&home()?, id),
-        ["sync"] => sync(&home()?),
-        ["items"] => items(&home()?),
-        ["balances"] => balances(&home()?),
-        ["schema"] => schema(&home()?),
-        ["sql", "--json", q @ ..] if q.len() <= 1 => sql(&home()?, q.first().copied(), true),
-        ["sql", q @ ..] if q.len() <= 1 => sql(&home()?, q.first().copied(), false),
-        ["unlink", id] => unlink(&home()?, id),
+        ["link"] => link(&cfg()?, None),
+        ["link", "--update", id] => link(&cfg()?, Some(id)),
+        ["sandbox-link"] => sandbox_link(&cfg()?, SANDBOX_INSTITUTION),
+        ["sandbox-link", "--institution", id] => sandbox_link(&cfg()?, id),
+        ["sync"] => sync(&cfg()?),
+        ["items"] => items(&cfg()?),
+        ["balances"] => balances(&cfg()?),
+        ["schema"] => schema(&cfg()?),
+        ["sql", "--json", q @ ..] if q.len() <= 1 => sql(&cfg()?, q.first().copied(), true),
+        ["sql", q @ ..] if q.len() <= 1 => sql(&cfg()?, q.first().copied(), false),
+        ["unlink", id] => unlink(&cfg()?, id),
+        ["notes", rest @ ..] => notes::list(&open_readonly(&cfg()?)?, rest),
+        ["note", "show", id] => notes::show(&open_readonly(&cfg()?)?, id),
+        ["note", rest @ ..] => notes::write(&mut open_db(&cfg()?)?, rest),
+        ["rules"] => rules::list(&open_readonly(&cfg()?)?),
+        ["rule", rest @ ..] => rules::write(&mut open_db(&cfg()?)?, rest),
+        ["unlock"] => session::unlock_command(&cfg()?).map(|()| ExitCode::SUCCESS),
+        ["lock"] => session::lock_command(&cfg()?).map(|()| ExitCode::SUCCESS),
+        ["session", seconds, socket] => {
+            session::serve(seconds, socket.as_ref()).map(|()| ExitCode::SUCCESS)
+        }
         _ => usage(),
     }
 }
 
-fn existing_db(home: &Home) -> Result<std::path::PathBuf> {
-    let path = home.db_path();
+fn existing_db(cfg: &Config) -> Result<std::path::PathBuf> {
+    let path = cfg.db_path();
     if !path.exists() {
         return Err(Error::msg(format!(
             "no {} database in {} yet; run `fin init`",
-            home.env,
-            home.dir.display()
+            cfg.env,
+            cfg.home.display()
         )));
     }
     Ok(path)
 }
 
-fn open_db(home: &Home) -> Result<Connection> {
-    let env = home.env;
-    let path = existing_db(home)?;
-    let key = keychain::load(env)?.ok_or_else(|| {
-        Error::msg(format!(
-            "{} exists but the Keychain has no key for it (service {}, account {})",
-            path.display(),
-            keychain::SERVICE,
-            keychain::account(env)
-        ))
-    })?;
-    db::open(&path, &key)
+fn open_db(cfg: &Config) -> Result<Connection> {
+    let path = existing_db(cfg)?;
+    db::open(&path, &session::key(cfg)?)
 }
 
-fn open_readonly(home: &Home) -> Result<Connection> {
-    let env = home.env;
-    let path = existing_db(home)?;
-    let key = keychain::load(env)?
-        .ok_or_else(|| Error::msg(format!("the Keychain has no key for the {env} database")))?;
-    db::open_readonly(&path, &key)
+fn open_readonly(cfg: &Config) -> Result<Connection> {
+    let path = existing_db(cfg)?;
+    db::open_readonly(&path, &session::key(cfg)?)
 }
 
 fn client(conn: &Connection, env: Env) -> Result<Plaid> {
     match (db::secret(conn, CLIENT_ID)?, db::secret(conn, SECRET)?) {
         (Some(id), Some(secret)) => Ok(Plaid::new(env, id, secret)),
         _ => Err(Error::msg(format!(
-            "no Plaid keys stored for {env}; put them in .env and run `fin init`"
+            "no Plaid keys stored for {env}; run `fin init`"
         ))),
     }
 }
@@ -142,11 +148,11 @@ fn access_token(conn: &Connection, item_id: &str) -> Result<String> {
         .ok_or_else(|| Error::msg(format!("no access token stored for item {item_id}")))
 }
 
-fn init(home: &Home) -> Result<ExitCode> {
-    let env = home.env;
-    let path = home.db_path();
-    let key = match (keychain::load(env)?, path.exists()) {
-        (Some(key), _) => key,
+fn init(cfg: &Config) -> Result<ExitCode> {
+    let env = cfg.env;
+    let path = cfg.db_path();
+    let (key, stored) = match (keychain::load(env)?, path.exists()) {
+        (Some(key), _) => (key, true),
         (None, true) => {
             return Err(Error::msg(format!(
                 "{} exists but the Keychain has no key for it; refusing to create a new key",
@@ -164,7 +170,7 @@ fn init(home: &Home) -> Result<ExitCode> {
             println!(
                 "Back it up in your password manager; without it the database cannot be read."
             );
-            key
+            (key, false)
         }
     };
     let created = !path.exists();
@@ -172,29 +178,71 @@ fn init(home: &Home) -> Result<ExitCode> {
     if created {
         println!("Created {}.", path.display());
     }
-
-    match home.plaid_keys() {
-        Some((id, secret)) => {
-            db::set_secret(&conn, CLIENT_ID, &id)?;
-            db::set_secret(&conn, SECRET, &secret)?;
-            println!("Stored the Plaid {env} keys in the database. You can delete .env now.");
-        }
-        None if db::secret(&conn, SECRET)?.is_some() => {
-            println!("Plaid {env} keys are already stored.");
-        }
-        None => {
-            println!(
-                "No Plaid keys found. Set PLAID_CLIENT_ID and PLAID_SECRET in .env, then run init again."
-            );
-            return Ok(ExitCode::FAILURE);
-        }
+    if stored {
+        keychain::reclaim(env, &key)?;
     }
+
+    if db::secret(&conn, SECRET)?.is_some() {
+        let answer = prompt(
+            &format!("Plaid {env} keys are already stored. Replace them? [y/N] "),
+            false,
+        )?;
+        if !answer.eq_ignore_ascii_case("y") {
+            return Ok(ExitCode::SUCCESS);
+        }
+    } else {
+        println!("Paste your Plaid keys from https://dashboard.plaid.com/developers/keys");
+    }
+    let id = prompt("Client ID: ", false)?;
+    let secret = prompt(&format!("{} secret: ", capitalize(env.name())), true)?;
+    if id.is_empty() || secret.is_empty() {
+        return Err(Error::msg("both keys are needed; nothing was stored"));
+    }
+    db::set_secret(&conn, CLIENT_ID, &id)?;
+    db::set_secret(&conn, SECRET, &secret)?;
+    println!("Stored the Plaid keys in the encrypted database. Next: `fin link`.");
     Ok(ExitCode::SUCCESS)
 }
 
-fn link(home: &Home, update: Option<&str>) -> Result<ExitCode> {
-    let env = home.env;
-    let mut conn = open_db(home)?;
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+/// Reads one line from stdin. With `hidden`, terminal echo is off while typing, via
+/// `stty`, so no terminal library is needed.
+fn prompt(label: &str, hidden: bool) -> Result<String> {
+    use std::io::{IsTerminal, Write};
+    use std::process::{Command, Stdio};
+
+    print!("{label}");
+    std::io::stdout().flush()?;
+    let stty = |arg: &str| {
+        Command::new("stty")
+            .arg(arg)
+            .stdin(Stdio::inherit())
+            .status()
+            .map(|_| ())
+    };
+    let hide = hidden && std::io::stdin().is_terminal();
+    if hide {
+        stty("-echo")?;
+    }
+    let mut line = String::new();
+    let read = std::io::stdin().read_line(&mut line);
+    if hide {
+        stty("echo")?;
+        println!();
+    }
+    read?;
+    Ok(line.trim().to_owned())
+}
+
+fn link(cfg: &Config, update: Option<&str>) -> Result<ExitCode> {
+    let env = cfg.env;
+    let mut conn = open_db(cfg)?;
     let plaid = client(&conn, env)?;
 
     if let Some(item_id) = update {
@@ -251,14 +299,14 @@ fn link(home: &Home, update: Option<&str>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn sandbox_link(home: &Home, institution: &str) -> Result<ExitCode> {
-    let env = home.env;
+fn sandbox_link(cfg: &Config, institution: &str) -> Result<ExitCode> {
+    let env = cfg.env;
     if env != Env::Sandbox {
         return Err(Error::msg(
-            "sandbox-link only works in sandbox: fin --env sandbox sandbox-link",
+            "sandbox-link only works in sandbox: set env = \"sandbox\" in the config first",
         ));
     }
-    let mut conn = open_db(home)?;
+    let mut conn = open_db(cfg)?;
     let plaid = client(&conn, env)?;
     let name = plaid.institution_name(institution)?;
     let (token, item_id) = plaid.exchange(&plaid.sandbox_public_token(institution)?)?;
@@ -267,9 +315,9 @@ fn sandbox_link(home: &Home, institution: &str) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn sync(home: &Home) -> Result<ExitCode> {
-    let env = home.env;
-    let mut conn = open_db(home)?;
+fn sync(cfg: &Config) -> Result<ExitCode> {
+    let env = cfg.env;
+    let mut conn = open_db(cfg)?;
     let plaid = client(&conn, env)?;
     let items = db::active_items(&conn)?;
     if items.is_empty() {
@@ -342,8 +390,8 @@ fn sync(home: &Home) -> Result<ExitCode> {
     })
 }
 
-fn items(home: &Home) -> Result<ExitCode> {
-    let conn = open_readonly(home)?;
+fn items(cfg: &Config) -> Result<ExitCode> {
+    let conn = open_readonly(cfg)?;
     let rows = output::query(
         &conn,
         "SELECT item_id, coalesce(institution_name, '?') AS institution,
@@ -360,8 +408,8 @@ fn items(home: &Home) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn balances(home: &Home) -> Result<ExitCode> {
-    let conn = open_readonly(home)?;
+fn balances(cfg: &Config) -> Result<ExitCode> {
+    let conn = open_readonly(cfg)?;
     let rows = output::query(
         &conn,
         "SELECT institution, account, mask, type,
@@ -375,8 +423,8 @@ fn balances(home: &Home) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn schema(home: &Home) -> Result<ExitCode> {
-    let conn = open_readonly(home)?;
+fn schema(cfg: &Config) -> Result<ExitCode> {
+    let conn = open_readonly(cfg)?;
     let rows = output::query(
         &conn,
         "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL AND name <> 'secrets'
@@ -391,7 +439,7 @@ fn schema(home: &Home) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn sql(home: &Home, query: Option<&str>, json: bool) -> Result<ExitCode> {
+fn sql(cfg: &Config, query: Option<&str>, json: bool) -> Result<ExitCode> {
     let query = match query {
         Some(q) => q.to_owned(),
         None => {
@@ -404,7 +452,7 @@ fn sql(home: &Home, query: Option<&str>, json: bool) -> Result<ExitCode> {
     if query.is_empty() {
         return usage();
     }
-    let conn = open_readonly(home)?;
+    let conn = open_readonly(cfg)?;
     let rows = match output::query(&conn, query, &[]) {
         Ok(r) => r,
         Err(Error::Db(rusqlite::Error::SqliteFailure(e, msg)))
@@ -425,9 +473,9 @@ fn sql(home: &Home, query: Option<&str>, json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn unlink(home: &Home, item_id: &str) -> Result<ExitCode> {
-    let env = home.env;
-    let mut conn = open_db(home)?;
+fn unlink(cfg: &Config, item_id: &str) -> Result<ExitCode> {
+    let env = cfg.env;
+    let mut conn = open_db(cfg)?;
     if db::item(&conn, item_id)?.is_none() {
         return Err(Error::msg(format!(
             "unknown item {item_id}; see `fin items`"

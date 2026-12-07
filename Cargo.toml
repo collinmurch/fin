@@ -5,6 +5,12 @@ edition = "2024"
 publish = false
 
 [dependencies]
+block2 = "0.6.2"
+core-foundation = "0.10"
+libc = "0.2.191"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSString"] }
+objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "block2", "LAContext"] }
 # On macOS, bundled SQLCipher uses CommonCrypto unless OPENSSL_DIR is set; don't set it.
 rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher", "hooks"] }
 security-framework = "3.7.0"
