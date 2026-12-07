@@ -6,7 +6,7 @@ encrypted database on your Mac. Then you, or an AI agent, can ask it questions w
 ```
 fin sync
 fin balances
-fin sql "select date, name, flow from v_transactions where date >= '2026-11-01'"
+fin sql "select date, payee, flow, category from v_transactions where date >= '2026-11-01'"
 ```
 
 Your data stays on your Mac, and the only thing fin talks to is Plaid. It needs macOS, because it
@@ -17,27 +17,31 @@ keeps its key in the Keychain.
 1. **Get Plaid access.** Sign up at [dashboard.plaid.com](https://dashboard.plaid.com) and ask for
    Production access to Transactions. Some banks, such as Chase, Bank of America, and Schwab, also
    need the forms in the dashboard's compliance center.
-2. **Install fin.** With [Rust](https://rustup.rs) installed, run this from a clone of this repo:
+2. **Install fin** with [Rust](https://rustup.rs), then sign it:
    ```
-   cargo install --locked --path .
-   codesign --force --options runtime --sign fin ~/.cargo/bin/fin
+   cargo install --locked --git https://github.com/collinmurch/fin
+   codesign --force --options runtime --sign "Apple Development" ~/.cargo/bin/fin
    ```
-   Signing lets macOS recognize fin after each update, so its Keychain doesn't ask for your
-   password again. `--sign` takes any code-signing certificate you have (`security find-identity
-   -p codesigning` lists them; an Xcode "Apple Development" one works). If you have none, make one
-   named `fin` once: in Keychain Access, choose Certificate Assistant > Create a Certificate, and
-   pick Self-Signed Root and Code Signing. Without one, skip `codesign`; fin works, but asks for
-   your password after updates.
+   Signing is how macOS knows a new build is still fin, so the Keychain doesn't ask for your
+   password after every update. `--sign` takes part of the name of any code-signing certificate
+   you have; `security find-identity -p codesigning` lists them. Xcode gives you an
+   "Apple Development" one. If you have none, make one: in Keychain Access, choose Certificate
+   Assistant > Create a Certificate, name it `fin`, and pick Self-Signed Root and Code Signing.
 3. **Make a folder for your finances and run `fin init` in it.** It asks for your Plaid keys, sets
-   up the encrypted database, and saves the folder in `~/.config/fin/config.toml`. If you sign fin
-   only after this, or with a different certificate, and it asks for your password after Touch ID,
-   run `fin init` again once: it remakes the Keychain item so it belongs to the signed fin.
+   up the encrypted database, and saves the folder in `~/.config/fin/config.toml`.
 4. **Link each bank with `fin link`.** It opens your browser to log in. Run it once per bank login.
 5. **Run `fin sync`.** A new bank can take a while to load two years of history; if sync says so,
    run it again later.
 
 After that, fin works from any folder. To move your finances, move the folder and change `home`
 in the config.
+
+### Updating
+
+Run both commands from step 2 again, signing with the same certificate. If fin asks for your
+password after Touch ID, the new build isn't signed like the old one: sign it, or, if you've
+switched certificates, run `fin init` once to hand the Keychain item to the new one. Answer no
+when it offers to replace your Plaid keys.
 
 ## Commands
 
@@ -47,13 +51,13 @@ in the config.
 | `fin balances` | Show what each account holds |
 | `fin items` | Show your linked banks and any problems |
 | `fin sql "..."` | Run a read-only query (`--json` for full values) |
-| `fin schema` | Show the tables |
-| `fin check` | Read every page of the database and report any damage |
-| `fin rules` | Show the rules that categorize transactions |
-| `fin notes` | Show your notes |
+| `fin schema` | Show the tables and views |
+| `fin rules` / `fin notes` | Show your rules and notes (see below) |
+| `fin check` | Read the whole database and report any damage |
 | `fin link --update <item_id>` | Log back in to a bank when sync asks you to |
 | `fin unlink <item_id>` | Disconnect a bank; its history stays |
 | `fin unlock` / `fin lock` | Start or end a Touch ID session (see below) |
+| `fin help` | List every command |
 
 Plaid charges per linked bank per month, so unlink banks you stop using.
 
@@ -85,8 +89,7 @@ your finance folder (or `~/.claude/settings.json`), with your own home folder in
 
 Start with `v_transactions` and `v_latest_balances`. Watch for these:
 
-- In `v_transactions`, `flow` is positive for money in and negative for money out, and `category`
-  says what each transaction is (see below).
+- `flow` is positive for money in and negative for money out.
 - A card's balance is what you owe.
 - Pending transactions get replaced when they post, so leave them out of totals.
 - Money moved between your own accounts shows up twice, once leaving and once arriving. fin pairs
@@ -94,16 +97,16 @@ Start with `v_transactions` and `v_latest_balances`. Watch for these:
   `v_transfers` lists every pair. Leave both sides out of income and spending. The pairing is a
   best guess from amounts, dates, and Plaid's categories, and a payment to a card fin can't see
   has no pair.
-- Plaid's categories are guesses, and often wrong when money moves between people. A friend paying
-  you back looks like income. Rules and notes fix that.
+- Plaid's categories are guesses, and often wrong when money moves between people: a friend
+  paying you back looks like income. Rules and notes fix that.
 
 ## Categories and rules
 
-A transaction's category comes from the first of these that applies: a note on it, a rule, a
+Each transaction's `category` comes from the first of these that applies: a note on it, a rule, a
 transfer between your own accounts, or Plaid's guess.
 
-A rule categorizes every transaction that matches a condition, including ones that haven't
-happened yet. The condition is SQL over the columns of `v_transactions`:
+A rule categorizes every transaction that matches a condition, including future ones. The
+condition is SQL over the columns of `v_transactions`:
 
 ```
 fin rule add rent \
@@ -111,11 +114,9 @@ fin rule add rent \
   --note "Rent; the Zelle is Sam's half"
 ```
 
-Try a condition first with `fin sql "select * from v_transactions where <condition>"`. If two
-rules match the same transaction, the older one wins. Rules never see each other: in a
-condition, `category` is what it would be with no rules at all, so a condition built on it can
-match differently from what that test query shows. Prefer `payee`, `flow`, and
-`plaid_category`.
+Try a condition first with `fin sql "select * from v_transactions where <condition>"`. Build it
+on `payee`, `flow`, and `plaid_category`, not `category`: rules can't see each other's
+categories. If two rules match the same transaction, the older one wins.
 
 ## Notes
 
@@ -139,11 +140,10 @@ a key kept in your Keychain. Only fin can read the key without asking for your p
 Plaid keys and bank logins are stored inside the encrypted database, and `fin sql` can't read
 them.
 
-Back up the folder to keep your history; Plaid only keeps about two years. Before a new version
-of fin changes the database's format, it saves a copy next to it, such as
-`data/production.db.v4.bak`; delete it once the new version works. `fin check` confirms the
-database is undamaged, and fin runs the same check before changing the format. A backup is useless without
-the key, so save the key in your password manager too:
+Back up the folder to keep your history; Plaid only keeps about two years. When an update
+changes the database's format, fin first checks it for damage and saves a copy beside it, such
+as `data/production.db.v4.bak`; delete the copy once the update works. A backup is useless
+without the key, so save the key in your password manager too:
 
 ```
 security find-generic-password -s finance -a db.production -w
