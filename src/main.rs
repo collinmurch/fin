@@ -1,3 +1,4 @@
+mod args;
 mod config;
 mod db;
 mod error;
@@ -32,6 +33,7 @@ usage: fin <command>
   balances                        latest balance per account
   sql [--json] [QUERY]            run one read-only query (QUERY from stdin if omitted)
   schema                          print the tables and views
+  check                           read every page of the database and report any damage
   unlink ITEM_ID                  remove an item at Plaid; its history stays
   unlock                          ask for Touch ID now, so commands that can't show it can run
   lock                            end the session before its time is up
@@ -95,8 +97,15 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
         ["items"] => items(&cfg()?),
         ["balances"] => balances(&cfg()?),
         ["schema"] => schema(&cfg()?),
-        ["sql", "--json", q @ ..] if q.len() <= 1 => sql(&cfg()?, q.first().copied(), true),
-        ["sql", q @ ..] if q.len() <= 1 => sql(&cfg()?, q.first().copied(), false),
+        ["check"] => check(&cfg()?),
+        ["sql", rest @ ..] => {
+            let json = rest.contains(&"--json");
+            match rest.iter().filter(|a| **a != "--json").collect::<Vec<_>>()[..] {
+                [] => sql(&cfg()?, None, json),
+                [q] => sql(&cfg()?, Some(q), json),
+                _ => usage(),
+            }
+        }
         ["unlink", id] => unlink(&cfg()?, id),
         ["notes", rest @ ..] => notes::list(&open_readonly(&cfg()?)?, rest),
         ["note", "show", id] => notes::show(&open_readonly(&cfg()?)?, id),
@@ -134,6 +143,24 @@ fn open_readonly(cfg: &Config) -> Result<Connection> {
     db::open_readonly(&path, &session::key(cfg)?)
 }
 
+fn check(cfg: &Config) -> Result<ExitCode> {
+    let path = existing_db(cfg)?;
+    let found = db::check(&path, &session::key(cfg)?)?;
+    if found.is_empty() {
+        println!("{} is sound.", path.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    for problem in &found {
+        println!("{problem}");
+    }
+    println!(
+        "{} has {} problem(s). Restore it from git or a .bak copy beside it.",
+        path.display(),
+        found.len()
+    );
+    Ok(ExitCode::FAILURE)
+}
+
 fn client(conn: &Connection, env: Env) -> Result<Plaid> {
     match (db::secret(conn, CLIENT_ID)?, db::secret(conn, SECRET)?) {
         (Some(id), Some(secret)) => Ok(Plaid::new(env, id, secret)),
@@ -144,7 +171,7 @@ fn client(conn: &Connection, env: Env) -> Result<Plaid> {
 }
 
 fn access_token(conn: &Connection, item_id: &str) -> Result<String> {
-    db::secret(conn, &db::token_name(item_id))?
+    db::access_token(conn, item_id)?
         .ok_or_else(|| Error::msg(format!("no access token stored for item {item_id}")))
 }
 
@@ -316,51 +343,18 @@ fn sandbox_link(cfg: &Config, institution: &str) -> Result<ExitCode> {
 }
 
 fn sync(cfg: &Config) -> Result<ExitCode> {
-    let env = cfg.env;
     let mut conn = open_db(cfg)?;
-    let plaid = client(&conn, env)?;
-    let items = db::active_items(&conn)?;
-    if items.is_empty() {
-        println!("No linked items; run `fin link`.");
-        return Ok(ExitCode::SUCCESS);
-    }
-    let tokens: Vec<Result<String>> = items
-        .iter()
-        .map(|i| access_token(&conn, &i.item_id))
-        .collect();
-
-    // Network work runs in parallel; writes happen afterwards on this thread, one
-    // transaction per item.
-    let fetched: Vec<Result<sync::Fetched>> = std::thread::scope(|s| {
-        let handles: Vec<_> = items
-            .iter()
-            .zip(&tokens)
-            .map(|(item, token)| {
-                let plaid = &plaid;
-                s.spawn(move || match token {
-                    Ok(t) => sync::fetch(plaid, t, item.cursor.as_deref()),
-                    Err(e) => Err(Error::msg(e.to_string())),
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err(Error::msg("sync thread panicked")))
-            })
-            .collect()
-    });
-    drop(tokens);
-
+    let plaid = client(&conn, cfg.env)?;
     let today: String = conn.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?;
-    let mut failed = 0;
-    for (item, result) in items.iter().zip(fetched) {
+    let outcomes = sync::run(&mut conn, &plaid, &today)?;
+    if outcomes.is_empty() {
+        println!("No linked items; run `fin link`.");
+    }
+    let mut failed = false;
+    for (item, outcome) in outcomes {
         let label = item.label();
-        let applied =
-            result.and_then(|f| db::apply_sync(&mut conn, &item.item_id, &f, &today).map(|()| f));
-        match applied {
-            Ok(f) => {
+        match outcome {
+            sync::Outcome::Synced(f) => {
                 print!(
                     "{label}: {} accounts, +{} ~{} -{} transactions",
                     f.accounts.len(),
@@ -373,9 +367,9 @@ fn sync(cfg: &Config) -> Result<ExitCode> {
                     Some(s) => println!(" (Plaid is still pulling history: {s}; sync again later)"),
                 }
             }
-            Err(e) => {
-                failed += 1;
-                db::set_error(&conn, &item.item_id, Some(&e.to_string()))?;
+            sync::Outcome::Skipped => println!("{label}: another sync updated it first"),
+            sync::Outcome::Failed(e) => {
+                failed = true;
                 println!("{label}: {e}");
                 if e.plaid_code().is_some_and(|c| REAUTH_CODES.contains(&c)) {
                     println!("  reconnect with: fin link --update {}", item.item_id);
@@ -383,7 +377,7 @@ fn sync(cfg: &Config) -> Result<ExitCode> {
             }
         }
     }
-    Ok(if failed > 0 {
+    Ok(if failed {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -398,11 +392,11 @@ fn items(cfg: &Config) -> Result<ExitCode> {
                 coalesce(synced_at, 'never') AS synced,
                 CASE WHEN removed_at IS NOT NULL THEN 'removed'
                      WHEN error IS NOT NULL THEN 'error: ' || error
-                     WHEN sync_status IS NOT NULL AND sync_status <> 'HISTORICAL_UPDATE_COMPLETE'
+                     WHEN sync_status IS NOT NULL AND sync_status <> ?1
                        THEN 'ok (history still loading)'
                      ELSE 'ok' END AS state
          FROM items ORDER BY removed_at IS NOT NULL, institution_name",
-        &[],
+        &[&sync::HISTORY_COMPLETE],
     )?;
     output::table(&rows);
     Ok(ExitCode::SUCCESS)
@@ -459,7 +453,7 @@ fn sql(cfg: &Config, query: Option<&str>, json: bool) -> Result<ExitCode> {
             if e.code == rusqlite::ErrorCode::AuthorizationForStatementDenied =>
         {
             return Err(Error::msg(format!(
-                "{}: fin sql is read-only and cannot read the secrets table",
+                "{}: fin sql only reads, and never the secrets table",
                 msg.unwrap_or_else(|| "not authorized".into())
             )));
         }
@@ -481,7 +475,7 @@ fn unlink(cfg: &Config, item_id: &str) -> Result<ExitCode> {
             "unknown item {item_id}; see `fin items`"
         )));
     }
-    if let Some(token) = db::secret(&conn, &db::token_name(item_id))? {
+    if let Some(token) = db::access_token(&conn, item_id)? {
         match client(&conn, env)?.item_remove(&token) {
             Err(e) if e.plaid_code() != Some("ITEM_NOT_FOUND") => return Err(e),
             _ => {}

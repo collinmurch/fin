@@ -39,35 +39,48 @@ read it first.
   authorizer. Keep it that way: new kinds of writes get their own command, never a
   writable SQL path.
 - **Sync never leaves a half-applied state.** Each bank login (a Plaid "item") is fetched over the
-  network in parallel, and then written in its own transaction. If fetching fails partway, nothing
-  for that item is written and its cursor stays where it was. If Plaid reports the data changed
-  mid-fetch, fin starts that item over from the saved cursor.
+  network in parallel. Then one transaction writes each item in its own savepoint and rebuilds
+  the derived tables once (`sync::run`). If fetching or writing an item fails, nothing for that
+  item is written and its cursor stays where it was. An item is written only if its cursor is
+  still the one the fetch started from, so overlapping syncs can't move it backwards. If Plaid
+  reports the data changed mid-fetch, fin starts that item over from the saved cursor.
+- **Every write is one transaction.** `db::atomically` begins `IMMEDIATE`, or opens a savepoint
+  when a transaction is already open; use it for every write. Every connection waits up to ten
+  seconds for another fin's write rather than failing.
 - **Notes and rules are the things fin can't fetch again.** A note is text with an optional category
   and dates, attached to any number of transactions. Plaid changes transaction ids (a pending
   transaction posts under a new id) and sometimes removes transactions, so links have no foreign
   key. Sync moves links from pending to posted, a removed transaction leaves its link in place
   (shown as missing), and each link keeps `seen_as`, a description to find it again by.
-- **Derived tables are rebuilt, never edited.** `transfers` and `rule_matches` are recomputed by
-  `db::rebuild_derived` at the end of every sync and rule change, inside the same transaction
-  (`db::atomically`). `v_transactions.category` layers them: a note's category, then a rule's,
-  then `transfer`, then Plaid's. `transfers.rs` pairs money leaving one account with the same
-  amount arriving in another. Its rules (Plaid categories, a five-day window, one bank
-  before two, app payments only with app deposits) came from checking real data for false pairs;
-  test any change to them the same way, and add a test for each case it handles.
+- **Derived data is rebuilt, never edited.** The `derived` table says where each
+  transaction's category comes from, as ids, never copies: the newest note with a category, the
+  oldest matching rule, and the other side of a transfer. `db::rebuild_derived` recomputes it at
+  the end of every sync, note or rule change, and schema upgrade, inside the same transaction.
+  Rules go last, and every condition runs before any match is written, so rules see notes and
+  transfers but never each other's categories. `v_transactions.category` layers them: a note's
+  category, then a rule's, then `transfer`, then Plaid's. `transfers.rs` pairs money leaving one account with the same
+  amount arriving in another, looking amounts up through the indexed `transactions.cents`. Its
+  rules (Plaid categories, a five-day window, one bank before two, app payments only with app
+  deposits) came from checking real data for false pairs; test any change to them the same way,
+  and add a test for each case it handles.
 - **Plaid's data is kept whole.** `transactions.raw` stores Plaid's full JSON so new questions can
   be answered without a schema change or a resync. Columns hold what queries use often.
 
 ## Where things are
 
-The code is in `src/`, one module per concern: `main.rs` holds the commands, `db.rs` the schema,
-writes, and the read-only connection, `sync.rs` the paging logic, `notes.rs` the note commands,
-`rules.rs` the rules, `transfers.rs` the transfer matching, `plaid.rs` the HTTP client, `link.rs`
-Plaid's hosted login flow, `keychain.rs` the key, `touchid.rs` and `session.rs` getting it, and
-`config.rs` the config.
+The code is in `src/`, one module per concern: `main.rs` holds the commands, `db.rs` opening
+the database, migrations, the read-only authorizer, items, and secrets, `sync.rs` fetching and
+writing a sync, `notes.rs` the note commands, `rules.rs` the rules, `args.rs` their flags,
+`transfers.rs` the transfer matching, `plaid.rs` the HTTP client, `link.rs` Plaid's hosted login
+flow, `keychain.rs` the key, `touchid.rs` and `session.rs` getting it, and `config.rs` the
+config.
 
-Schema changes are appended to `MIGRATIONS` in `db.rs` and run the next time fin opens the
-database. Never edit a released migration, and never drop data in one: users' databases can't be
-rebuilt, because Plaid keeps only about two years of history and notes exist nowhere else.
+Schema changes are new files in `src/migrations/`, listed in `MIGRATIONS` in `db.rs`. They run
+the next time fin opens the database, all in one transaction with the derived-table rebuild,
+after fin checks every page for damage, as `fin check` does, and copies the file to
+`<file>.v<old version>.bak`. Never edit a released migration, and never drop data in one:
+users' databases can't be rebuilt, because Plaid keeps only about two years of history and
+notes exist nowhere else.
 
 ## Working on it
 

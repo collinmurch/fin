@@ -4,315 +4,25 @@ use std::time::Duration;
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, params};
-use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::keychain::Key;
-use crate::sync::Fetched;
 use crate::{rules, transfers};
 
 /// Each entry upgrades the schema by one version; `user_version` counts how many have run.
 /// Never edit an entry once released: users' databases already ran it. Append a new one.
-const MIGRATIONS: &[&str] = &[SCHEMA_V1, NOTES_V2, TRANSFERS_V3, CATEGORIES_V4];
+const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/1_schema.sql"),
+    include_str!("migrations/2_notes.sql"),
+    include_str!("migrations/3_transfers.sql"),
+    include_str!("migrations/4_categories.sql"),
+    include_str!("migrations/5_cents.sql"),
+    include_str!("migrations/6_derived.sql"),
+];
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
-const SCHEMA_V1: &str = r#"
--- Plaid keys and access tokens. `fin sql` cannot read this table.
-CREATE TABLE secrets (
-    name  TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-
-CREATE TABLE items (
-    item_id          TEXT PRIMARY KEY,
-    institution_id   TEXT,
-    institution_name TEXT,
-    cursor           TEXT,
-    sync_status      TEXT,
-    error            TEXT,
-    linked_at        TEXT NOT NULL,
-    synced_at        TEXT,
-    removed_at       TEXT
-);
-
-CREATE TABLE accounts (
-    account_id    TEXT PRIMARY KEY,
-    item_id       TEXT NOT NULL REFERENCES items(item_id),
-    name          TEXT,
-    official_name TEXT,
-    mask          TEXT,
-    type          TEXT,
-    subtype       TEXT,
-    currency      TEXT
-);
-
-CREATE TABLE balances (
-    account_id   TEXT NOT NULL REFERENCES accounts(account_id),
-    as_of        TEXT NOT NULL,
-    current      REAL,
-    available    REAL,
-    credit_limit REAL,
-    PRIMARY KEY (account_id, as_of)
-);
-
-CREATE TABLE transactions (
-    transaction_id    TEXT PRIMARY KEY,
-    account_id        TEXT NOT NULL REFERENCES accounts(account_id),
-    date              TEXT NOT NULL,
-    authorized_date   TEXT,
-    name              TEXT,
-    merchant_name     TEXT,
-    amount            REAL NOT NULL,
-    currency          TEXT,
-    pending           INTEGER NOT NULL,
-    category          TEXT,
-    category_detailed TEXT,
-    payment_channel   TEXT,
-    raw               TEXT NOT NULL
-);
-CREATE INDEX transactions_date ON transactions(date);
-CREATE INDEX transactions_account ON transactions(account_id);
-
-CREATE VIEW v_transactions AS
-SELECT t.date,
-       i.institution_name AS institution,
-       a.name AS account,
-       coalesce(t.merchant_name, t.name) AS payee,
-       -t.amount AS flow,
-       t.category,
-       t.category_detailed,
-       t.pending,
-       t.transaction_id
-FROM transactions t
-JOIN accounts a USING (account_id)
-JOIN items i USING (item_id);
-
-CREATE VIEW v_latest_balances AS
-SELECT i.institution_name AS institution,
-       a.name AS account,
-       a.mask,
-       a.type,
-       a.subtype,
-       b.as_of,
-       b.current,
-       b.available,
-       b.credit_limit,
-       a.account_id
-FROM accounts a
-JOIN items i USING (item_id)
-JOIN balances b ON b.account_id = a.account_id
- AND b.as_of = (SELECT max(as_of) FROM balances WHERE account_id = a.account_id)
-WHERE i.removed_at IS NULL;
-"#;
-
-const NOTES_V2: &str = r#"
--- What the user knows about their money. A note attached to one transaction explains it; attached
--- to several, it groups them (a trip, a split bill); with only dates, it describes a period.
-CREATE TABLE notes (
-    note_id    INTEGER PRIMARY KEY,
-    body       TEXT NOT NULL CHECK (body <> ''),
-    tag        TEXT CHECK (tag <> ''),
-    starts     TEXT CHECK (starts IS date(starts)),
-    ends       TEXT CHECK (ends IS date(ends)),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    CHECK (starts IS NULL OR ends IS NULL OR starts <= ends)
-);
-
--- No foreign key to transactions: Plaid can remove a transaction, and the note must survive.
--- `seen_as` records what the transaction looked like, so a lost link can be found again.
-CREATE TABLE note_transactions (
-    note_id        INTEGER NOT NULL REFERENCES notes(note_id) ON DELETE CASCADE,
-    transaction_id TEXT NOT NULL,
-    seen_as        TEXT NOT NULL,
-    PRIMARY KEY (note_id, transaction_id)
-);
-CREATE INDEX note_transactions_transaction ON note_transactions(transaction_id);
-
-DROP VIEW v_transactions;
-CREATE VIEW v_transactions AS
-SELECT t.date,
-       i.institution_name AS institution,
-       a.name AS account,
-       coalesce(t.merchant_name, t.name) AS payee,
-       -t.amount AS flow,
-       t.category,
-       t.category_detailed,
-       t.pending,
-       n.note_ids,
-       n.tags,
-       n.notes,
-       t.transaction_id
-FROM transactions t
-JOIN accounts a USING (account_id)
-JOIN items i USING (item_id)
-LEFT JOIN (SELECT nt.transaction_id,
-                  group_concat(n.note_id, ',') AS note_ids,
-                  group_concat(n.tag, ',') AS tags,
-                  group_concat(n.body, ' | ') AS notes
-           FROM note_transactions nt
-           JOIN notes n USING (note_id)
-           GROUP BY nt.transaction_id) n USING (transaction_id);
-
-CREATE VIEW v_notes AS
-SELECT n.note_id,
-       n.tag,
-       n.starts,
-       n.ends,
-       count(nt.transaction_id) AS transactions,
-       count(nt.transaction_id) - count(t.transaction_id) AS missing,
-       round(sum(-t.amount), 2) AS flow,
-       min(t.date) AS first_date,
-       max(t.date) AS last_date,
-       n.body,
-       n.created_at,
-       n.updated_at
-FROM notes n
-LEFT JOIN note_transactions nt USING (note_id)
-LEFT JOIN transactions t USING (transaction_id)
-GROUP BY n.note_id;
-"#;
-
-const TRANSFERS_V3: &str = r#"
--- Money the user moved between their own accounts, as pairs of transactions. Derived: fin
--- rebuilds it after every sync (see transfers.rs), so it is never edited by hand.
-CREATE TABLE transfers (
-    out_id TEXT PRIMARY KEY,
-    in_id  TEXT NOT NULL UNIQUE,
-    days   INTEGER NOT NULL
-);
-
-DROP VIEW v_transactions;
-CREATE VIEW v_transactions AS
-SELECT t.date,
-       i.institution_name AS institution,
-       a.name AS account,
-       coalesce(t.merchant_name, t.name) AS payee,
-       -t.amount AS flow,
-       t.category,
-       t.category_detailed,
-       t.pending,
-       coalesce(oa.name, oa.mask, x.other_account) AS transfer_account,
-       x.other_id AS transfer_id,
-       n.note_ids,
-       n.tags,
-       n.notes,
-       t.transaction_id
-FROM transactions t
-JOIN accounts a USING (account_id)
-JOIN items i USING (item_id)
-LEFT JOIN (SELECT p.transaction_id, p.other_id, o.account_id AS other_account
-           FROM (SELECT out_id AS transaction_id, in_id AS other_id FROM transfers
-                 UNION ALL
-                 SELECT in_id, out_id FROM transfers) p
-           JOIN transactions o ON o.transaction_id = p.other_id) x USING (transaction_id)
-LEFT JOIN accounts oa ON oa.account_id = x.other_account
-LEFT JOIN (SELECT nt.transaction_id,
-                  group_concat(n.note_id, ',') AS note_ids,
-                  group_concat(n.tag, ',') AS tags,
-                  group_concat(n.body, ' | ') AS notes
-           FROM note_transactions nt
-           JOIN notes n USING (note_id)
-           GROUP BY nt.transaction_id) n USING (transaction_id);
-
-CREATE VIEW v_transfers AS
-SELECT o.date AS sent,
-       i.date AS arrived,
-       coalesce(oa.name, oa.mask, o.account_id) AS from_account,
-       coalesce(ia.name, ia.mask, i.account_id) AS to_account,
-       o.amount,
-       CASE WHEN 'LOAN_PAYMENTS' IN (o.category, i.category) THEN 'payment' ELSE 'transfer' END
-         AS kind,
-       x.out_id,
-       x.in_id
-FROM transfers x
-JOIN transactions o ON o.transaction_id = x.out_id
-JOIN transactions i ON i.transaction_id = x.in_id
-JOIN accounts oa ON oa.account_id = o.account_id
-JOIN accounts ia ON ia.account_id = i.account_id;
-"#;
-
-const CATEGORIES_V4: &str = r#"
--- A category says what a transaction is (rent, poker, a trip). A note can set one for its
--- transactions; a rule sets one for every transaction its condition matches.
-ALTER TABLE notes RENAME COLUMN tag TO category;
-
--- `condition` is an SQL expression over v_transactions' columns, run read-only.
-CREATE TABLE rules (
-    rule_id    INTEGER PRIMARY KEY,
-    category   TEXT NOT NULL CHECK (category <> ''),
-    condition  TEXT NOT NULL CHECK (condition <> ''),
-    note       TEXT CHECK (note <> ''),
-    created_at TEXT NOT NULL
-);
-
--- Derived: rebuilt after every sync and rule change (see rules.rs). The oldest rule wins.
-CREATE TABLE rule_matches (
-    transaction_id TEXT PRIMARY KEY,
-    rule_id        INTEGER NOT NULL
-);
-
-DROP VIEW v_notes;
-CREATE VIEW v_notes AS
-SELECT n.note_id,
-       n.category,
-       n.starts,
-       n.ends,
-       count(nt.transaction_id) AS transactions,
-       count(nt.transaction_id) - count(t.transaction_id) AS missing,
-       round(sum(-t.amount), 2) AS flow,
-       min(t.date) AS first_date,
-       max(t.date) AS last_date,
-       n.body,
-       n.created_at,
-       n.updated_at
-FROM notes n
-LEFT JOIN note_transactions nt USING (note_id)
-LEFT JOIN transactions t USING (transaction_id)
-GROUP BY n.note_id;
-
--- category: a note's category, else a rule's, else 'transfer' for a matched pair, else Plaid's.
-DROP VIEW v_transactions;
-CREATE VIEW v_transactions AS
-SELECT t.date,
-       i.institution_name AS institution,
-       a.name AS account,
-       coalesce(t.merchant_name, t.name) AS payee,
-       -t.amount AS flow,
-       coalesce((SELECT n2.category
-                 FROM note_transactions nt2 JOIN notes n2 USING (note_id)
-                 WHERE nt2.transaction_id = t.transaction_id AND n2.category IS NOT NULL
-                 ORDER BY n2.note_id DESC LIMIT 1),
-                r.category,
-                CASE WHEN x.other_id IS NOT NULL THEN 'transfer' END,
-                lower(t.category)) AS category,
-       t.pending,
-       coalesce(n.notes, r.note) AS notes,
-       n.note_ids,
-       rm.rule_id,
-       coalesce(oa.name, oa.mask, x.other_account) AS transfer_account,
-       x.other_id AS transfer_id,
-       t.category AS plaid_category,
-       t.category_detailed AS plaid_detailed,
-       t.transaction_id
-FROM transactions t
-JOIN accounts a USING (account_id)
-JOIN items i USING (item_id)
-LEFT JOIN rule_matches rm USING (transaction_id)
-LEFT JOIN rules r ON r.rule_id = rm.rule_id
-LEFT JOIN (SELECT p.transaction_id, p.other_id, o.account_id AS other_account
-           FROM (SELECT out_id AS transaction_id, in_id AS other_id FROM transfers
-                 UNION ALL
-                 SELECT in_id, out_id FROM transfers) p
-           JOIN transactions o ON o.transaction_id = p.other_id) x USING (transaction_id)
-LEFT JOIN accounts oa ON oa.account_id = x.other_account
-LEFT JOIN (SELECT nt.transaction_id,
-                  group_concat(n.note_id, ',') AS note_ids,
-                  group_concat(n.body, ' | ') AS notes
-           FROM note_transactions nt
-           JOIN notes n USING (note_id)
-           GROUP BY nt.transaction_id) n USING (transaction_id);
-"#;
+/// The current UTC time in SQL, for `*_at` columns.
+pub const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
 
 /// Opens (creating if needed) the database for writing and brings the schema up to date.
 pub fn open(path: &Path, key: &Key) -> Result<Connection> {
@@ -323,7 +33,8 @@ pub fn open(path: &Path, key: &Key) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
     unlock(&conn, key)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    prepare(&mut conn)?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    migrate(&mut conn)?;
     Ok(conn)
 }
 
@@ -332,16 +43,14 @@ pub fn open(path: &Path, key: &Key) -> Result<Connection> {
 pub fn open_readonly(path: &Path, key: &Key) -> Result<Connection> {
     let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     unlock(&conn, key)?;
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version < SCHEMA_VERSION {
-        drop(conn);
-        drop(open(path, key)?);
-        return open_readonly(path, key);
-    }
-    if version != SCHEMA_VERSION {
-        return Err(Error::msg(format!(
-            "database schema is version {version}; this fin only knows {SCHEMA_VERSION}"
-        )));
+    match version(&conn)? {
+        v if v < SCHEMA_VERSION => {
+            drop(conn);
+            drop(open(path, key)?);
+            return open_readonly(path, key);
+        }
+        v if v > SCHEMA_VERSION => return Err(too_new(v)),
+        _ => {}
     }
     conn.authorizer(Some(read_only))?;
     Ok(conn)
@@ -350,11 +59,15 @@ pub fn open_readonly(path: &Path, key: &Key) -> Result<Connection> {
 #[cfg(test)]
 pub fn open_memory() -> Result<Connection> {
     let mut conn = Connection::open_in_memory()?;
-    prepare(&mut conn)?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    migrate(&mut conn)?;
     Ok(conn)
 }
 
+/// Keys the connection and checks the key opens the file. Waits for another fin's write to
+/// finish rather than failing with "database is locked".
 fn unlock(conn: &Connection, key: &Key) -> Result<()> {
+    conn.busy_timeout(Duration::from_secs(10))?;
     conn.pragma_update(None, "key", format!("x'{}'", key.hex()))?;
     match conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
         r.get::<_, i64>(0)
@@ -369,52 +82,138 @@ fn unlock(conn: &Connection, key: &Key) -> Result<()> {
     }
 }
 
-fn prepare(conn: &mut Connection) -> Result<()> {
-    conn.busy_timeout(Duration::from_secs(10))?;
-    conn.pragma_update(None, "foreign_keys", true)?;
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version > SCHEMA_VERSION {
-        return Err(Error::msg(format!(
-            "database schema is version {version}; this fin only knows {SCHEMA_VERSION}"
-        )));
-    }
-    for (done, migration) in MIGRATIONS.iter().enumerate().skip(version as usize) {
-        conn.execute_batch(&format!(
-            "BEGIN; {migration} PRAGMA user_version = {}; COMMIT;",
-            done + 1
-        ))?;
-    }
-    if version < SCHEMA_VERSION {
-        atomically(conn, rebuild_derived)?;
-    }
-    Ok(())
+fn version(conn: &Connection) -> Result<i64> {
+    Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
 }
 
-/// Runs `f` in one transaction, with the connection itself in hand (a rusqlite Transaction
-/// can't install the read-only authorizer that rules need).
+fn too_new(version: i64) -> Error {
+    Error::msg(format!(
+        "database schema is version {version}; this fin only knows {SCHEMA_VERSION}"
+    ))
+}
+
+/// Runs every pending migration and then rebuilds the derived tables, all in one transaction,
+/// so a failure leaves the database as it was. The version is read again once the write lock
+/// is held, so when two fins open an old database at once, the second finds the work done.
+/// A file is checked for damage and copied to `<file>.v<old version>.bak` before it changes.
+fn migrate(conn: &mut Connection) -> Result<()> {
+    if version(conn)? == SCHEMA_VERSION {
+        return Ok(());
+    }
+    atomically(conn, |conn| {
+        let from = version(conn)?;
+        if from > SCHEMA_VERSION {
+            return Err(too_new(from));
+        }
+        if from == SCHEMA_VERSION {
+            return Ok(());
+        }
+        if let Some(path) = conn.path().filter(|p| from > 0 && !p.is_empty()) {
+            if let Some(first) = damage(conn)?.first() {
+                return Err(Error::msg(format!(
+                    "the database is damaged, so fin won't upgrade it ({first}); see `fin check`"
+                )));
+            }
+            let copy = format!("{path}.v{from}.bak");
+            std::fs::copy(path, &copy)
+                .map_err(|e| Error::msg(format!("copying the database to {copy}: {e}")))?;
+        }
+        for migration in &MIGRATIONS[from as usize..] {
+            conn.execute_batch(migration)?;
+        }
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        rebuild_derived(conn)
+    })
+}
+
+/// Opens the database read-only, without upgrading it, and lists everything wrong with it:
+/// `damage`, plus rows whose parent row is gone. Empty when the database is sound.
+pub fn check(path: &Path, key: &Key) -> Result<Vec<String>> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    unlock(&conn, key)?;
+    let mut found = damage(&conn)?;
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+    let orphans = stmt.query_map([], |r| {
+        Ok(format!(
+            "{} row {} refers to a missing {} row",
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?
+        ))
+    })?;
+    for orphan in orphans {
+        found.push(orphan?);
+    }
+    Ok(found)
+}
+
+/// Reads every page: SQLCipher checks each page's HMAC, which fails if the file was damaged or
+/// changed without the key, and then SQLite checks every table and index. SQLite can't read a
+/// page that fails its HMAC, so its check runs only once every page passes.
+fn damage(conn: &Connection) -> Result<Vec<String>> {
+    for pragma in ["cipher_integrity_check", "integrity_check"] {
+        let mut stmt = conn.prepare(&format!("PRAGMA {pragma}"))?;
+        let found = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter(|line| !matches!(line.as_deref(), Ok("ok")))
+            .collect::<rusqlite::Result<Vec<_>>>();
+        match found {
+            Ok(found) if found.is_empty() => {}
+            Ok(found) => return Ok(found),
+            Err(rusqlite::Error::SqliteFailure(e, msg)) if e.code == ErrorCode::DatabaseCorrupt => {
+                return Ok(vec![msg.unwrap_or_else(|| e.to_string())]);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// Runs `f` in one transaction, or in a savepoint when a transaction is already open, so a
+/// failure undoes only what `f` did. It hands over the connection itself, since a rusqlite
+/// Transaction can't install the read-only authorizer that rules need.
 pub fn atomically<T>(
     conn: &mut Connection,
     f: impl FnOnce(&mut Connection) -> Result<T>,
 ) -> Result<T> {
-    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let (begin, commit, rollback) = if conn.is_autocommit() {
+        ("BEGIN IMMEDIATE", "COMMIT", "ROLLBACK")
+    } else {
+        (
+            "SAVEPOINT nested",
+            "RELEASE nested",
+            "ROLLBACK TO nested; RELEASE nested",
+        )
+    };
+    conn.execute_batch(begin)?;
     match f(conn) {
         Ok(v) => {
-            conn.execute_batch("COMMIT")?;
+            conn.execute_batch(commit)?;
             Ok(v)
         }
         Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
+            let _ = conn.execute_batch(rollback);
             Err(e)
         }
     }
 }
 
-/// Recomputes the tables fin derives from transactions: transfer pairs and rule matches.
-/// Callers run it inside the transaction that changed the data, via `atomically`.
+/// Recomputes `derived`, which says where each transaction's category comes from. Callers run
+/// it inside the transaction that changed transactions, notes, or rules, via `atomically`.
+/// Rules go last and see the rest, but not each other.
 pub fn rebuild_derived(conn: &mut Connection) -> Result<()> {
+    conn.execute_batch(
+        "DELETE FROM derived;
+         INSERT INTO derived (transaction_id, note_id)
+         SELECT nt.transaction_id, max(n.note_id)
+         FROM note_transactions nt
+         JOIN notes n USING (note_id)
+         JOIN transactions t USING (transaction_id)
+         WHERE n.category IS NOT NULL
+         GROUP BY nt.transaction_id;",
+    )?;
     transfers::rebuild(conn)?;
-    rules::rebuild(conn)?;
-    Ok(())
+    rules::rebuild(conn)
 }
 
 const READ_PRAGMAS: &[&str] = &[
@@ -444,6 +243,22 @@ pub fn read_only(ctx: AuthContext<'_>) -> Authorization {
     } else {
         Authorization::Deny
     }
+}
+
+/// Parses a note or rule id ("3" or "#3") and checks that it exists.
+pub fn find(conn: &Connection, what: &str, id: &str) -> Result<i64> {
+    let n: i64 = id
+        .trim_start_matches('#')
+        .parse()
+        .map_err(|_| Error::msg(format!("'{id}' is not a {what} id")))?;
+    conn.query_row(
+        &format!("SELECT 1 FROM {what}s WHERE {what}_id = ?"),
+        [n],
+        |_| Ok(()),
+    )
+    .optional()?
+    .ok_or_else(|| Error::msg(format!("no {what} {n}; see `fin {what}s`")))?;
+    Ok(n)
 }
 
 pub struct Item {
@@ -485,8 +300,12 @@ pub fn active_items(conn: &Connection) -> Result<Vec<Item>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub fn token_name(item_id: &str) -> String {
+fn token_name(item_id: &str) -> String {
     format!("access_token.{item_id}")
+}
+
+pub fn access_token(conn: &Connection, item_id: &str) -> Result<Option<String>> {
+    secret(conn, &token_name(item_id))
 }
 
 pub fn secret(conn: &Connection, name: &str) -> Result<Option<String>> {
@@ -514,19 +333,21 @@ pub fn add_item(
     institution_id: Option<&str>,
     institution_name: Option<&str>,
 ) -> Result<()> {
-    let tx = conn.transaction()?;
-    set_secret(&tx, &token_name(item_id), access_token)?;
-    tx.execute(
-        "INSERT INTO items (item_id, institution_id, institution_name, linked_at)
-         VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
-         ON CONFLICT (item_id) DO UPDATE SET
-           institution_id = coalesce(excluded.institution_id, institution_id),
-           institution_name = coalesce(excluded.institution_name, institution_name),
-           error = NULL, removed_at = NULL",
-        params![item_id, institution_id, institution_name],
-    )?;
-    tx.commit()?;
-    Ok(())
+    atomically(conn, |conn| {
+        set_secret(conn, &token_name(item_id), access_token)?;
+        conn.execute(
+            &format!(
+                "INSERT INTO items (item_id, institution_id, institution_name, linked_at)
+                 VALUES (?, ?, ?, {NOW})
+                 ON CONFLICT (item_id) DO UPDATE SET
+                   institution_id = coalesce(excluded.institution_id, institution_id),
+                   institution_name = coalesce(excluded.institution_name, institution_name),
+                   error = NULL, removed_at = NULL"
+            ),
+            params![item_id, institution_id, institution_name],
+        )?;
+        Ok(())
+    })
 }
 
 pub fn set_error(conn: &Connection, item_id: &str, error: Option<&str>) -> Result<()> {
@@ -539,126 +360,11 @@ pub fn set_error(conn: &Connection, item_id: &str, error: Option<&str>) -> Resul
 
 /// Marks an item removed and deletes its access token; its history stays.
 pub fn remove_item(conn: &mut Connection, item_id: &str) -> Result<()> {
-    let tx = conn.transaction()?;
-    tx.execute("DELETE FROM secrets WHERE name = ?", [token_name(item_id)])?;
-    tx.execute(
-        "UPDATE items SET removed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), cursor = NULL
-         WHERE item_id = ?",
-        [item_id],
-    )?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
-    v.get(k)
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::msg(format!("Plaid response is missing {k}")))
-}
-
-fn opt_str<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
-    v.get(k).and_then(Value::as_str)
-}
-
-fn opt_f64(v: &Value, k: &str) -> Option<f64> {
-    v.get(k).and_then(Value::as_f64)
-}
-
-fn currency(v: &Value) -> Option<&str> {
-    opt_str(v, "iso_currency_code").or_else(|| opt_str(v, "unofficial_currency_code"))
-}
-
-/// Writes one complete sync run (accounts, today's balances, transaction changes, and the
-/// new cursor) in a single transaction, so a failure leaves the item where it was.
-pub fn apply_sync(conn: &mut Connection, item_id: &str, f: &Fetched, as_of: &str) -> Result<()> {
     atomically(conn, |conn| {
-        {
-            let mut upsert_account = conn.prepare(
-            "INSERT INTO accounts (account_id, item_id, name, official_name, mask, type, subtype, currency)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT (account_id) DO UPDATE SET
-               name = excluded.name, official_name = excluded.official_name, mask = excluded.mask,
-               type = excluded.type, subtype = excluded.subtype, currency = excluded.currency",
-        )?;
-            let mut balance = conn.prepare(
-            "INSERT OR REPLACE INTO balances (account_id, as_of, current, available, credit_limit)
-             VALUES (?, ?, ?, ?, ?)",
-        )?;
-            for a in &f.accounts {
-                let id = field(a, "account_id")?;
-                let b = a.get("balances").unwrap_or(&Value::Null);
-                upsert_account.execute(params![
-                    id,
-                    item_id,
-                    opt_str(a, "name"),
-                    opt_str(a, "official_name"),
-                    opt_str(a, "mask"),
-                    opt_str(a, "type"),
-                    opt_str(a, "subtype"),
-                    currency(b),
-                ])?;
-                balance.execute(params![
-                    id,
-                    as_of,
-                    opt_f64(b, "current"),
-                    opt_f64(b, "available"),
-                    opt_f64(b, "limit"),
-                ])?;
-            }
-
-            // Closed accounts can still have transactions; keep them rather than fail the item.
-            let mut placeholder =
-                conn.prepare("INSERT OR IGNORE INTO accounts (account_id, item_id) VALUES (?, ?)")?;
-            let mut upsert_txn = conn.prepare(
-            "INSERT OR REPLACE INTO transactions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )?;
-            for t in f.added.iter().chain(&f.modified) {
-                let account_id = field(t, "account_id")?;
-                placeholder.execute(params![account_id, item_id])?;
-                let amount = opt_f64(t, "amount")
-                    .ok_or_else(|| Error::msg("Plaid transaction is missing amount"))?;
-                let pfc = t.get("personal_finance_category").unwrap_or(&Value::Null);
-                upsert_txn.execute(params![
-                    field(t, "transaction_id")?,
-                    account_id,
-                    field(t, "date")?,
-                    opt_str(t, "authorized_date"),
-                    opt_str(t, "name"),
-                    opt_str(t, "merchant_name"),
-                    amount,
-                    currency(t),
-                    t.get("pending").and_then(Value::as_bool).unwrap_or(false),
-                    opt_str(pfc, "primary"),
-                    opt_str(pfc, "detailed"),
-                    opt_str(t, "payment_channel"),
-                    t.to_string(),
-                ])?;
-            }
-
-            // A posted transaction replaces its pending version under a new id; notes follow it.
-            let mut follow = conn.prepare(
-            "UPDATE OR IGNORE note_transactions SET transaction_id = ?1 WHERE transaction_id = ?2",
-        )?;
-            let mut unfollowed =
-                conn.prepare("DELETE FROM note_transactions WHERE transaction_id = ?")?;
-            for t in &f.added {
-                if let Some(pending_id) = opt_str(t, "pending_transaction_id") {
-                    follow.execute(params![field(t, "transaction_id")?, pending_id])?;
-                    unfollowed.execute([pending_id])?;
-                }
-            }
-
-            let mut delete = conn.prepare("DELETE FROM transactions WHERE transaction_id = ?")?;
-            for id in &f.removed {
-                delete.execute([id])?;
-            }
-        }
-        rebuild_derived(conn)?;
+        conn.execute("DELETE FROM secrets WHERE name = ?", [token_name(item_id)])?;
         conn.execute(
-            "UPDATE items SET cursor = coalesce(nullif(?, ''), cursor), sync_status = ?,
-           synced_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), error = NULL
-         WHERE item_id = ?",
-            params![f.cursor, f.status, item_id],
+            &format!("UPDATE items SET removed_at = {NOW}, cursor = NULL WHERE item_id = ?"),
+            [item_id],
         )?;
         Ok(())
     })
@@ -716,38 +422,166 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
+    /// A database as a release with schema `version` left it, plus `extra` SQL.
+    fn old_database(name: &str, version: usize, extra: &str) -> std::path::PathBuf {
+        let path = temp_path(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        unlock(&conn, &Key::for_test('a')).unwrap();
+        conn.execute_batch(&format!(
+            "{} PRAGMA user_version = {version};
+             INSERT INTO items (item_id, linked_at) VALUES ('i', 'now');
+             INSERT INTO accounts (account_id, item_id) VALUES ('a', 'i'), ('b', 'i');
+             INSERT INTO transactions
+               (transaction_id, account_id, date, amount, pending, category, raw)
+             VALUES ('t', 'a', '2026-01-01', 1.5, 0, 'TRANSFER_OUT', '{{}}'),
+                    ('u', 'b', '2026-01-02', -1.5, 0, 'TRANSFER_IN', '{{}}');
+             {extra}",
+            MIGRATIONS[..version].concat()
+        ))
+        .unwrap();
+        path
+    }
+
+    fn raw_version(path: &Path) -> i64 {
+        let conn = Connection::open(path).unwrap();
+        unlock(&conn, &Key::for_test('a')).unwrap();
+        version(&conn).unwrap()
+    }
+
     #[test]
     fn old_databases_upgrade_in_place_even_when_opened_for_reading() {
-        let path = temp_path("upgrade");
-        {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let conn = Connection::open(&path).unwrap();
-            unlock(&conn, &Key::for_test('a')).unwrap();
-            conn.execute_batch(&format!(
-                "{SCHEMA_V1} PRAGMA user_version = 1;
-                 INSERT INTO items (item_id, linked_at) VALUES ('i', 'now');
-                 INSERT INTO accounts (account_id, item_id) VALUES ('a', 'i'), ('b', 'i');
-                 INSERT INTO transactions
-                   (transaction_id, account_id, date, amount, pending, category, raw)
-                 VALUES ('t', 'a', '2026-01-01', 1.5, 0, 'TRANSFER_OUT', '{{}}'),
-                        ('u', 'b', '2026-01-02', -1.5, 0, 'TRANSFER_IN', '{{}}');"
-            ))
-            .unwrap();
-        }
+        let path = old_database("upgrade", 1, "");
         let conn = open_readonly(&path, &Key::for_test('a')).unwrap();
-        let (notes, transfer): (Option<String>, String) = conn
+        let (notes, transfer, cents): (Option<String>, String, i64) = conn
             .query_row(
-                "SELECT notes, transfer_id FROM v_transactions WHERE transaction_id = 't'",
+                "SELECT notes, transfer_id, (SELECT cents FROM transactions WHERE transaction_id = 't')
+                 FROM v_transactions WHERE transaction_id = 't'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!((notes, transfer.as_str()), (None, "u"));
-        let conn = open(&path, &Key::for_test('a')).unwrap();
-        let version: i64 = conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))
+        assert_eq!((notes, transfer.as_str(), cents), (None, "u", 150));
+        assert_eq!(raw_version(&path), SCHEMA_VERSION);
+
+        let backup = path.with_extension("db.v1.bak");
+        assert_eq!(
+            raw_version(&backup),
+            1,
+            "the copy is the database as it was"
+        );
+        let mode = std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn notes_and_rules_categorize_the_same_after_an_upgrade() {
+        let path = old_database(
+            "categories",
+            4,
+            "INSERT INTO notes (note_id, body, category, created_at, updated_at)
+               VALUES (1, 'A gift', 'gift', 'now', 'now');
+             INSERT INTO note_transactions VALUES (1, 't', 'seen');
+             INSERT INTO rules (rule_id, category, condition, created_at)
+               VALUES (1, 'refund', 'flow > 0', 'now');
+             INSERT INTO transfers VALUES ('t', 'u', 1);
+             INSERT INTO rule_matches VALUES ('u', 1);",
+        );
+        let conn = open_readonly(&path, &Key::for_test('a')).unwrap();
+        let rows: Vec<(String, String, String)> = conn
+            .prepare(
+                "SELECT category, transfer_id, coalesce(notes, '') FROM v_transactions
+                 ORDER BY transaction_id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
+        let row = |c: &str, x: &str, n: &str| (c.to_string(), x.to_string(), n.to_string());
+        assert_eq!(rows, [row("gift", "u", "A gift"), row("refund", "t", "")]);
+        assert_eq!(raw_version(&path.with_extension("db.v4.bak")), 4);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_failed_upgrade_changes_nothing() {
+        let path = old_database("failed", 1, "CREATE TABLE rules (x);");
+        let err = open(&path, &Key::for_test('a')).err().unwrap();
+        assert!(err.to_string().contains("rules"), "{err}");
+        let conn = Connection::open(&path).unwrap();
+        unlock(&conn, &Key::for_test('a')).unwrap();
+        let tables: String = conn
+            .query_row(
+                "SELECT group_concat(name, ',') FROM
+                   (SELECT name FROM sqlite_schema
+                    WHERE name IN ('notes', 'transfers', 'rules') ORDER BY name)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, "rules", "migrations 2 and 3 were undone");
+        assert_eq!(version(&conn).unwrap(), 1);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    fn damage_last_page(path: &Path) {
+        let mut bytes = std::fs::read(path).unwrap();
+        let i = bytes.len() - 2000;
+        bytes[i] ^= 0xff;
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn check_finds_a_damaged_page() {
+        let path = temp_path("check");
+        {
+            let mut conn = open(&path, &Key::for_test('a')).unwrap();
+            for i in 0..100 {
+                add_item(
+                    &mut conn,
+                    &format!("item{i}"),
+                    "tok",
+                    None,
+                    Some(&"x".repeat(200)),
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(
+            check(&path, &Key::for_test('a')).unwrap(),
+            Vec::<String>::new()
+        );
+        damage_last_page(&path);
+        let found = check(&path, &Key::for_test('a')).unwrap();
+        assert!(found.iter().any(|p| p.contains("HMAC")), "{found:?}");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_database_is_not_upgraded() {
+        let path = old_database("damaged", 1, "");
+        damage_last_page(&path);
+        let err = open(&path, &Key::for_test('a')).err().unwrap();
+        assert!(err.to_string().contains("damaged"), "{err}");
+        assert!(!path.with_extension("db.v1.bak").exists());
+        assert_eq!(raw_version(&path), 1);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn fins_opening_an_old_database_at_once_upgrade_it_once() {
+        let path = old_database("race", 1, "");
+        std::thread::scope(|s| {
+            let opens: Vec<_> = (0..6)
+                .map(|_| s.spawn(|| open_readonly(&path, &Key::for_test('a')).map(drop)))
+                .collect();
+            for open in opens {
+                open.join().unwrap().unwrap();
+            }
+        });
+        assert_eq!(raw_version(&path), SCHEMA_VERSION);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

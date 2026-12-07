@@ -8,22 +8,44 @@ use crate::error::Result;
 const WINDOW_DAYS: i64 = 5;
 
 /// Pairs money leaving one of the user's accounts with the same amount arriving in another, and
-/// replaces the `transfers` table with the result. Both sides must be posted and categorized by
+/// records each pair in `derived`, once from each side. Both sides must be posted and categorized by
 /// Plaid as a transfer or a loan payment, which keeps out coincidences such as a fare and a fee
 /// refund of the same amount. Money Plaid says went out through an app (Venmo and the like) is
 /// usually a payment to someone, funded from the bank; it pairs only with money that Plaid says
 /// came in from an app, as when the app's balance is cashed out. Each transaction joins at most
-/// one pair. Pairs within one bank
-/// come first, since those land at once, and then the closest dates, so a run of identical
-/// amounts pairs off in order.
-pub fn rebuild(conn: &Connection) -> Result<usize> {
-    let mut candidates = conn.prepare(
-        "SELECT o.transaction_id, i.transaction_id,
-                CAST(abs(julianday(i.date) - julianday(o.date)) AS INTEGER) AS days,
+/// one pair. Pairs within one bank come first, since those land at once, and then the closest
+/// dates, so a run of identical amounts pairs off in order.
+pub fn rebuild(conn: &Connection) -> Result<()> {
+    let mut candidates = conn.prepare(CANDIDATES)?;
+    let rows = candidates.query_map([WINDOW_DAYS], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+
+    let mut insert = conn.prepare(
+        "INSERT INTO derived (transaction_id, transfer_id) VALUES (?1, ?2), (?2, ?1)
+         ON CONFLICT (transaction_id) DO UPDATE SET transfer_id = excluded.transfer_id",
+    )?;
+    let mut used = HashSet::new();
+    for row in rows {
+        let (out_id, in_id) = row?;
+        if used.contains(&out_id) || used.contains(&in_id) {
+            continue;
+        }
+        insert.execute([&out_id, &in_id])?;
+        used.insert(out_id);
+        used.insert(in_id);
+    }
+    Ok(())
+}
+
+/// Every possible pair, best first. `i.cents = -o.cents` looks up the opposite amount in
+/// `transactions_cents`; without that index this compares every pair of transactions.
+const CANDIDATES: &str = "SELECT o.transaction_id, i.transaction_id,
+                abs(julianday(i.date) - julianday(o.date)) AS days,
                 oa.item_id <> ia.item_id AS between_banks
          FROM transactions o
          JOIN transactions i
-           ON round(i.amount * 100) = -round(o.amount * 100)
+           ON i.cents = -o.cents
           AND i.account_id <> o.account_id
           AND abs(julianday(i.date) - julianday(o.date)) <= ?1
          JOIN accounts oa ON oa.account_id = o.account_id
@@ -33,38 +55,12 @@ pub fn rebuild(conn: &Connection) -> Result<usize> {
            AND i.category IN ('TRANSFER_IN', 'LOAN_PAYMENTS')
            AND (o.category_detailed IS NOT 'TRANSFER_OUT_TRANSFER_OUT_FROM_APPS'
                 OR i.category_detailed IS 'TRANSFER_IN_TRANSFER_IN_FROM_APPS')
-         ORDER BY between_banks, days, o.date, o.transaction_id, i.transaction_id",
-    )?;
-    let rows = candidates.query_map([WINDOW_DAYS], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-        ))
-    })?;
-
-    conn.execute("DELETE FROM transfers", [])?;
-    let mut insert =
-        conn.prepare("INSERT INTO transfers (out_id, in_id, days) VALUES (?, ?, ?)")?;
-    let mut used = HashSet::new();
-    let mut pairs = 0;
-    for row in rows {
-        let (out_id, in_id, days) = row?;
-        if used.contains(&out_id) || used.contains(&in_id) {
-            continue;
-        }
-        insert.execute(rusqlite::params![out_id, in_id, days])?;
-        used.insert(out_id);
-        used.insert(in_id);
-        pairs += 1;
-    }
-    Ok(pairs)
-}
+         ORDER BY between_banks, days, o.date, o.transaction_id, i.transaction_id";
 
 #[cfg(test)]
 mod tests {
     use crate::db;
-    use crate::sync::Fetched;
+    use crate::sync::{self, Fetched};
     use rusqlite::Connection;
     use serde_json::{Value, json};
 
@@ -98,14 +94,14 @@ mod tests {
                 cursor: "c".into(),
                 ..Fetched::default()
             };
-            db::apply_sync(&mut conn, item, &f, "2026-01-31").unwrap();
+            sync::apply(&mut conn, item, f, "2026-01-31").unwrap();
         }
         conn
     }
 
     fn pairs(conn: &Connection) -> Vec<(String, String)> {
         let mut s = conn
-            .prepare("SELECT out_id, in_id FROM transfers ORDER BY out_id")
+            .prepare("SELECT out_id, in_id FROM v_transfers ORDER BY out_id")
             .unwrap();
         s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
@@ -221,6 +217,20 @@ mod tests {
     }
 
     #[test]
+    fn matching_looks_amounts_up_by_index() {
+        let conn = setup(vec![]);
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", super::CANDIDATES))
+            .unwrap()
+            .query_map([super::WINDOW_DAYS], |r| r.get("detail"))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let plan = plan.join("; ");
+        assert!(plan.contains("transactions_cents"), "{plan}");
+    }
+
+    #[test]
     fn pairs_are_rebuilt_when_plaid_removes_a_side() {
         let mut conn = setup(vec![
             txn("out", "checking", "2026-01-05", 500.0, "TRANSFER_OUT"),
@@ -232,7 +242,7 @@ mod tests {
             cursor: "c2".into(),
             ..Fetched::default()
         };
-        db::apply_sync(&mut conn, "bank", &f, "2026-01-31").unwrap();
+        sync::apply(&mut conn, "bank", f, "2026-01-31").unwrap();
         assert!(pairs(&conn).is_empty());
     }
 }

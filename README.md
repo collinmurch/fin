@@ -48,6 +48,7 @@ in the config.
 | `fin items` | Show your linked banks and any problems |
 | `fin sql "..."` | Run a read-only query (`--json` for full values) |
 | `fin schema` | Show the tables |
+| `fin check` | Read every page of the database and report any damage |
 | `fin rules` | Show the rules that categorize transactions |
 | `fin notes` | Show your notes |
 | `fin link --update <item_id>` | Log back in to a bank when sync asks you to |
@@ -111,7 +112,10 @@ fin rule add rent \
 ```
 
 Try a condition first with `fin sql "select * from v_transactions where <condition>"`. If two
-rules match the same transaction, the older one wins.
+rules match the same transaction, the older one wins. Rules never see each other: in a
+condition, `category` is what it would be with no rules at all, so a condition built on it can
+match differently from what that test query shows. Prefer `payee`, `flow`, and
+`plaid_category`.
 
 ## Notes
 
@@ -135,8 +139,11 @@ a key kept in your Keychain. Only fin can read the key without asking for your p
 Plaid keys and bank logins are stored inside the encrypted database, and `fin sql` can't read
 them.
 
-Back up the folder to keep your history; Plaid only keeps about two years. A backup is useless
-without the key, so save the key in your password manager too:
+Back up the folder to keep your history; Plaid only keeps about two years. Before a new version
+of fin changes the database's format, it saves a copy next to it, such as
+`data/production.db.v4.bak`; delete it once the new version works. `fin check` confirms the
+database is undamaged, and fin runs the same check before changing the format. A backup is useless without
+the key, so save the key in your password manager too:
 
 ```
 security find-generic-password -s finance -a db.production -w

@@ -2,6 +2,8 @@ use std::process::ExitCode;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::args::Args;
+use crate::db::{self, NOW};
 use crate::error::{Error, Result};
 use crate::output;
 
@@ -16,62 +18,7 @@ pub const USAGE: &str = "\
                                   change a note; an empty value clears a category or date
   note delete ID                  delete a note (its transactions are untouched)";
 
-const STAMP: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
-
-/// Flags with values (`--category x`, `--category=x`) and the remaining positional words.
-struct Args<'a> {
-    category: Option<&'a str>,
-    from: Option<&'a str>,
-    to: Option<&'a str>,
-    words: Vec<&'a str>,
-}
-
-fn parse<'a>(args: &[&'a str]) -> Result<Args<'a>> {
-    let mut out = Args {
-        category: None,
-        from: None,
-        to: None,
-        words: Vec::new(),
-    };
-    let mut it = args.iter().copied();
-    while let Some(a) = it.next() {
-        let (name, inline) = match a.split_once('=') {
-            Some((n, v)) if n.starts_with("--") => (n, Some(v)),
-            _ => (a, None),
-        };
-        let slot = match name {
-            "--category" => &mut out.category,
-            "--from" => &mut out.from,
-            "--to" => &mut out.to,
-            _ if a.starts_with("--") => return Err(Error::msg(format!("unknown option {a}"))),
-            _ => {
-                out.words.push(a);
-                continue;
-            }
-        };
-        let value = match inline {
-            Some(v) => v,
-            None => it
-                .next()
-                .ok_or_else(|| Error::msg(format!("{name} needs a value")))?,
-        };
-        *slot = Some(value.trim());
-    }
-    Ok(out)
-}
-
-fn note_id(s: &str) -> Result<i64> {
-    s.trim_start_matches('#')
-        .parse()
-        .map_err(|_| Error::msg(format!("'{s}' is not a note id")))
-}
-
-fn require_note(conn: &Connection, id: i64) -> Result<()> {
-    let found = conn
-        .query_row("SELECT 1 FROM notes WHERE note_id = ?", [id], |_| Ok(()))
-        .optional()?;
-    found.ok_or_else(|| Error::msg(format!("no note {id}; see `fin notes`")))
-}
+const FLAGS: &[&str] = &["--category", "--from", "--to"];
 
 /// A short description of a transaction as it looks now, kept with the link.
 fn seen_as(conn: &Connection, transaction_id: &str) -> Result<Option<String>> {
@@ -116,7 +63,7 @@ fn attach(conn: &Connection, id: i64, transaction_ids: &[&str]) -> Result<usize>
 
 fn touch(conn: &Connection, id: i64) -> Result<()> {
     conn.execute(
-        &format!("UPDATE notes SET updated_at = {STAMP} WHERE note_id = ?"),
+        &format!("UPDATE notes SET updated_at = {NOW} WHERE note_id = ?"),
         [id],
     )?;
     Ok(())
@@ -140,89 +87,93 @@ fn blank_to_null(v: Option<&str>) -> Option<&str> {
     v.filter(|s| !s.is_empty())
 }
 
-/// `fin note add|attach|detach|edit|delete`: every write to notes goes through here.
+fn usage() -> Error {
+    Error::msg(format!("usage:\n{USAGE}"))
+}
+
+/// `fin note add|attach|detach|edit|delete`: every write to notes goes through here, and
+/// rebuilds `derived`, since a note's category outranks the rest.
 pub fn write(conn: &mut Connection, args: &[&str]) -> Result<ExitCode> {
     let Some((&action, rest)) = args.split_first() else {
-        return Err(Error::msg(format!("usage:\n{USAGE}")));
+        return Err(usage());
     };
-    let a = parse(rest)?;
-    let tx = conn.transaction()?;
-    let message = match (action, a.words.as_slice()) {
-        ("add", [body, txns @ ..]) => {
-            checked(tx.execute(
-                &format!(
-                    "INSERT INTO notes (body, category, starts, ends, created_at, updated_at)
-                     VALUES (?, ?, ?, ?, {STAMP}, {STAMP})"
-                ),
-                params![
-                    body.trim(),
-                    blank_to_null(a.category),
-                    blank_to_null(a.from),
-                    blank_to_null(a.to)
-                ],
-            ))?;
-            let id = tx.last_insert_rowid();
-            let n = attach(&tx, id, txns)?;
-            format!("Note {id} written, covering {n} transaction(s).")
-        }
-        ("attach", [id, txns @ ..]) if !txns.is_empty() => {
-            let id = note_id(id)?;
-            require_note(&tx, id)?;
-            let n = attach(&tx, id, txns)?;
-            touch(&tx, id)?;
-            format!("Note {id}: attached {n} transaction(s).")
-        }
-        ("detach", [id, txns @ ..]) if !txns.is_empty() => {
-            let id = note_id(id)?;
-            require_note(&tx, id)?;
-            let mut n = 0;
-            for t in txns {
-                n += tx.execute(
-                    "DELETE FROM note_transactions WHERE note_id = ? AND transaction_id = ?",
-                    params![id, t],
-                )?;
-            }
-            touch(&tx, id)?;
-            format!("Note {id}: detached {n} transaction(s).")
-        }
-        ("edit", [id, body @ ..]) if body.len() <= 1 => {
-            let id = note_id(id)?;
-            require_note(&tx, id)?;
-            if let Some(body) = body.first() {
+    let a = Args::parse(rest, FLAGS)?;
+    let (category, from, to) = (a.get("--category"), a.get("--from"), a.get("--to"));
+    let message = db::atomically(conn, |tx| {
+        let message = match (action, a.words.as_slice()) {
+            ("add", [body, txns @ ..]) => {
                 checked(tx.execute(
-                    "UPDATE notes SET body = ? WHERE note_id = ?",
-                    params![body.trim(), id],
+                    &format!(
+                        "INSERT INTO notes (body, category, starts, ends, created_at, updated_at)
+                         VALUES (?, ?, ?, ?, {NOW}, {NOW})"
+                    ),
+                    params![
+                        body.trim(),
+                        blank_to_null(category),
+                        blank_to_null(from),
+                        blank_to_null(to)
+                    ],
                 ))?;
+                let id = tx.last_insert_rowid();
+                let n = attach(tx, id, txns)?;
+                format!("Note {id} written, covering {n} transaction(s).")
             }
-            for (column, value) in [("category", a.category), ("starts", a.from), ("ends", a.to)] {
-                if let Some(v) = value {
+            ("attach", [id, txns @ ..]) if !txns.is_empty() => {
+                let id = db::find(tx, "note", id)?;
+                let n = attach(tx, id, txns)?;
+                touch(tx, id)?;
+                format!("Note {id}: attached {n} transaction(s).")
+            }
+            ("detach", [id, txns @ ..]) if !txns.is_empty() => {
+                let id = db::find(tx, "note", id)?;
+                let mut n = 0;
+                for t in txns {
+                    n += tx.execute(
+                        "DELETE FROM note_transactions WHERE note_id = ? AND transaction_id = ?",
+                        params![id, t],
+                    )?;
+                }
+                touch(tx, id)?;
+                format!("Note {id}: detached {n} transaction(s).")
+            }
+            ("edit", [id, body @ ..]) if body.len() <= 1 => {
+                let id = db::find(tx, "note", id)?;
+                if let Some(body) = body.first() {
                     checked(tx.execute(
-                        &format!("UPDATE notes SET {column} = ? WHERE note_id = ?"),
-                        params![blank_to_null(Some(v)), id],
+                        "UPDATE notes SET body = ? WHERE note_id = ?",
+                        params![body.trim(), id],
                     ))?;
                 }
+                for (column, value) in [("category", category), ("starts", from), ("ends", to)] {
+                    if let Some(v) = value {
+                        checked(tx.execute(
+                            &format!("UPDATE notes SET {column} = ? WHERE note_id = ?"),
+                            params![blank_to_null(Some(v)), id],
+                        ))?;
+                    }
+                }
+                touch(tx, id)?;
+                format!("Note {id} updated.")
             }
-            touch(&tx, id)?;
-            format!("Note {id} updated.")
-        }
-        ("delete", [id]) => {
-            let id = note_id(id)?;
-            require_note(&tx, id)?;
-            tx.execute("DELETE FROM notes WHERE note_id = ?", [id])?;
-            format!("Note {id} deleted.")
-        }
-        _ => return Err(Error::msg(format!("usage:\n{USAGE}"))),
-    };
-    tx.commit()?;
+            ("delete", [id]) => {
+                let id = db::find(tx, "note", id)?;
+                tx.execute("DELETE FROM notes WHERE note_id = ?", [id])?;
+                format!("Note {id} deleted.")
+            }
+            _ => return Err(usage()),
+        };
+        db::rebuild_derived(tx)?;
+        Ok(message)
+    })?;
     println!("{message}");
     Ok(ExitCode::SUCCESS)
 }
 
 /// `fin notes`
 pub fn list(conn: &Connection, args: &[&str]) -> Result<ExitCode> {
-    let a = parse(args)?;
-    if !a.words.is_empty() || a.from.is_some() || a.to.is_some() {
-        return Err(Error::msg(format!("usage:\n{USAGE}")));
+    let a = Args::parse(args, &["--category"])?;
+    if !a.words.is_empty() {
+        return Err(usage());
     }
     let rows = output::query(
         conn,
@@ -234,7 +185,7 @@ pub fn list(conn: &Connection, args: &[&str]) -> Result<ExitCode> {
          FROM v_notes
          WHERE ?1 IS NULL OR category = ?1
          ORDER BY coalesce(starts, first_date, created_at) DESC, note_id DESC",
-        &[&a.category],
+        &[&a.get("--category")],
     )?;
     output::table(&rows);
     Ok(ExitCode::SUCCESS)
@@ -242,8 +193,7 @@ pub fn list(conn: &Connection, args: &[&str]) -> Result<ExitCode> {
 
 /// `fin note show ID`
 pub fn show(conn: &Connection, id: &str) -> Result<ExitCode> {
-    let id = note_id(id)?;
-    require_note(conn, id)?;
+    let id = db::find(conn, "note", id)?;
     let (body, category, starts, ends): (String, Option<String>, Option<String>, Option<String>) =
         conn.query_row(
             "SELECT body, category, starts, ends FROM notes WHERE note_id = ?",
@@ -285,7 +235,7 @@ pub fn show(conn: &Connection, id: &str) -> Result<ExitCode> {
 mod tests {
     use super::*;
     use crate::db;
-    use crate::sync::Fetched;
+    use crate::sync::{self, Fetched};
     use serde_json::json;
 
     fn txn(id: &str, amount: f64, pending_id: Option<&str>) -> serde_json::Value {
@@ -302,12 +252,11 @@ mod tests {
                 json!({"account_id": "acc", "name": "Checking", "mask": "0000", "balances": {}}),
             ],
             added,
-            modified: vec![],
             removed: removed.iter().map(|s| s.to_string()).collect(),
             cursor: "c".into(),
-            status: None,
+            ..Fetched::default()
         };
-        db::apply_sync(conn, "item", &f, "2026-01-10").unwrap();
+        sync::apply(conn, "item", f, "2026-01-10").unwrap();
     }
 
     fn setup() -> Connection {

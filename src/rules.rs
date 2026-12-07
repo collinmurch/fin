@@ -1,9 +1,10 @@
 use std::process::ExitCode;
 
 use rusqlite::hooks::{AuthContext, Authorization};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
-use crate::db;
+use crate::args::Args;
+use crate::db::{self, NOW};
 use crate::error::{Error, Result};
 use crate::output;
 
@@ -11,16 +12,16 @@ pub const USAGE: &str = "\
   rules                           list rules and how many transactions each categorizes
   rule add CATEGORY CONDITION [--note TEXT]
                                   categorize every transaction, past and future, that matches
-                                  CONDITION, an SQL expression over v_transactions' columns
+                                  CONDITION, an SQL expression over v_transactions' columns;
+                                  there, `category` is what it would be without any rules
   rule edit ID [--category NAME] [--condition SQL] [--note TEXT]
                                   change a rule; an empty --note clears it
   rule delete ID                  delete a rule";
 
-/// Replaces `rule_matches` with what every rule matches now. Conditions run under the same
-/// read-only authorizer as `fin sql`, so a rule can't write or read secrets. When rules
-/// overlap, the oldest wins; a category from a note outranks them all (see v_transactions).
+/// Records in `derived` the oldest rule matching each transaction. Every condition runs before
+/// any match is written, so none sees another rule's category. Conditions run under the same
+/// read-only authorizer as `fin sql`, so a rule can't write or read secrets.
 pub fn rebuild(conn: &mut Connection) -> Result<()> {
-    conn.execute("DELETE FROM rule_matches", [])?;
     let rules: Vec<(i64, String)> = conn
         .prepare("SELECT rule_id, condition FROM rules ORDER BY rule_id")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -37,8 +38,11 @@ pub fn rebuild(conn: &mut Connection) -> Result<()> {
         .collect();
     conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
 
-    let mut insert =
-        conn.prepare("INSERT OR IGNORE INTO rule_matches (transaction_id, rule_id) VALUES (?, ?)")?;
+    let mut insert = conn.prepare(
+        "INSERT INTO derived (transaction_id, rule_id) VALUES (?, ?)
+         ON CONFLICT (transaction_id) DO UPDATE SET rule_id = excluded.rule_id
+         WHERE rule_id IS NULL",
+    )?;
     for (id, ids) in found? {
         for t in ids {
             insert.execute(params![t, id])?;
@@ -48,9 +52,6 @@ pub fn rebuild(conn: &mut Connection) -> Result<()> {
 }
 
 fn matching(conn: &Connection, condition: &str) -> Result<Vec<String>> {
-    if condition.contains(';') {
-        return Err(Error::msg("a condition is one expression, without ';'"));
-    }
     let sql = format!("SELECT transaction_id FROM v_transactions WHERE ({condition})");
     let mut stmt = conn.prepare(&sql).map_err(|e| match e {
         rusqlite::Error::SqliteFailure(f, _)
@@ -66,50 +67,7 @@ fn matching(conn: &Connection, condition: &str) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-fn rule_id(s: &str) -> Result<i64> {
-    s.trim_start_matches('#')
-        .parse()
-        .map_err(|_| Error::msg(format!("'{s}' is not a rule id")))
-}
-
-#[derive(Default)]
-struct Args<'a> {
-    category: Option<&'a str>,
-    condition: Option<&'a str>,
-    note: Option<&'a str>,
-    words: Vec<&'a str>,
-}
-
-fn parse<'a>(args: &[&'a str]) -> Result<Args<'a>> {
-    let mut out = Args::default();
-    let mut it = args.iter().copied();
-    while let Some(a) = it.next() {
-        let (name, inline) = match a.split_once('=') {
-            Some((n, v)) if n.starts_with("--") => (n, Some(v)),
-            _ => (a, None),
-        };
-        let slot = match name {
-            "--category" => &mut out.category,
-            "--condition" => &mut out.condition,
-            "--note" => &mut out.note,
-            _ if a.starts_with("--") => return Err(Error::msg(format!("unknown option {a}"))),
-            _ => {
-                out.words.push(a);
-                continue;
-            }
-        };
-        let value = match inline {
-            Some(v) => v,
-            None => it
-                .next()
-                .ok_or_else(|| Error::msg(format!("{name} needs a value")))?,
-        };
-        *slot = Some(value.trim());
-    }
-    Ok(out)
-}
-
-fn usage_error() -> Error {
+fn usage() -> Error {
     Error::msg(format!("usage:\n{USAGE}"))
 }
 
@@ -117,33 +75,32 @@ fn usage_error() -> Error {
 /// so a condition that doesn't run is refused and nothing changes.
 pub fn write(conn: &mut Connection, args: &[&str]) -> Result<ExitCode> {
     let Some((&action, rest)) = args.split_first() else {
-        return Err(usage_error());
+        return Err(usage());
     };
-    let a = parse(rest)?;
-    db::atomically(conn, |tx| {
-        let id = match (action, a.words.as_slice()) {
-            ("add", [category, condition]) if a.category.is_none() && a.condition.is_none() => {
+    let a = Args::parse(rest, &["--category", "--condition", "--note"])?;
+    let message = db::atomically(conn, |tx| {
+        let (id, deleted) = match (action, a.words.as_slice()) {
+            ("add", [category, condition])
+                if a.get("--category").is_none() && a.get("--condition").is_none() =>
+            {
                 tx.execute(
-                    "INSERT INTO rules (category, condition, note, created_at)
-                 VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                    &format!(
+                        "INSERT INTO rules (category, condition, note, created_at)
+                         VALUES (?, ?, ?, {NOW})"
+                    ),
                     params![
                         category.trim(),
                         condition.trim(),
-                        a.note.filter(|n| !n.is_empty())
+                        a.get("--note").filter(|n| !n.is_empty())
                     ],
                 )
                 .map_err(|_| Error::msg("a rule needs a category and a condition"))?;
-                Some(tx.last_insert_rowid())
+                (tx.last_insert_rowid(), false)
             }
             ("edit", [id]) => {
-                let id = rule_id(id)?;
-                require_rule(tx, id)?;
-                for (column, value) in [
-                    ("category", a.category),
-                    ("condition", a.condition),
-                    ("note", a.note),
-                ] {
-                    if let Some(v) = value {
+                let id = db::find(tx, "rule", id)?;
+                for column in ["category", "condition", "note"] {
+                    if let Some(v) = a.get(&format!("--{column}")) {
                         tx.execute(
                             &format!("UPDATE rules SET {column} = nullif(?, '') WHERE rule_id = ?"),
                             params![v, id],
@@ -151,36 +108,31 @@ pub fn write(conn: &mut Connection, args: &[&str]) -> Result<ExitCode> {
                         .map_err(|_| Error::msg(format!("a rule's {column} can't be empty")))?;
                     }
                 }
-                Some(id)
+                (id, false)
             }
             ("delete", [id]) => {
-                let id = rule_id(id)?;
-                require_rule(tx, id)?;
+                let id = db::find(tx, "rule", id)?;
                 tx.execute("DELETE FROM rules WHERE rule_id = ?", [id])?;
-                println!("Rule {id} deleted.");
-                None
+                (id, true)
             }
-            _ => return Err(usage_error()),
+            _ => return Err(usage()),
         };
         db::rebuild_derived(tx)?;
-        if let Some(id) = id {
-            let (category, n): (String, i64) = tx.query_row(
-                "SELECT category, (SELECT count(*) FROM rule_matches WHERE rule_id = ?1)
-             FROM rules WHERE rule_id = ?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            println!("Rule {id} categorizes {n} transaction(s) as {category}.");
+        if deleted {
+            return Ok(format!("Rule {id} deleted."));
         }
-        Ok(())
+        let (category, n): (String, i64) = tx.query_row(
+            "SELECT category, (SELECT count(*) FROM derived WHERE rule_id = ?1)
+             FROM rules WHERE rule_id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(format!(
+            "Rule {id} categorizes {n} transaction(s) as {category}."
+        ))
     })?;
+    println!("{message}");
     Ok(ExitCode::SUCCESS)
-}
-
-fn require_rule(conn: &Connection, id: i64) -> Result<()> {
-    conn.query_row("SELECT 1 FROM rules WHERE rule_id = ?", [id], |_| Ok(()))
-        .optional()?
-        .ok_or_else(|| Error::msg(format!("no rule {id}; see `fin rules`")))
 }
 
 /// `fin rules`
@@ -188,7 +140,7 @@ pub fn list(conn: &Connection) -> Result<ExitCode> {
     let rows = output::query(
         conn,
         "SELECT r.rule_id AS id, r.category,
-                (SELECT count(*) FROM rule_matches m WHERE m.rule_id = r.rule_id) AS txns,
+                (SELECT count(*) FROM derived d WHERE d.rule_id = r.rule_id) AS txns,
                 r.condition, r.note
          FROM rules r ORDER BY r.rule_id",
         &[],
@@ -201,7 +153,7 @@ pub fn list(conn: &Connection) -> Result<ExitCode> {
 mod tests {
     use super::*;
     use crate::notes;
-    use crate::sync::Fetched;
+    use crate::sync::{self, Fetched};
     use serde_json::{Value, json};
 
     fn txn(id: &str, date: &str, name: &str, amount: f64) -> Value {
@@ -219,7 +171,7 @@ mod tests {
             cursor: "c".into(),
             ..Fetched::default()
         };
-        db::apply_sync(conn, "item", &f, "2026-03-01").unwrap();
+        sync::apply(conn, "item", f, "2026-03-01").unwrap();
     }
 
     fn category(conn: &Connection, id: &str) -> Option<String> {
@@ -290,6 +242,47 @@ mod tests {
     }
 
     #[test]
+    fn a_note_outranks_a_rule_which_outranks_a_transfer_which_outranks_plaid() {
+        let mut conn = db::open_memory().unwrap();
+        db::add_item(&mut conn, "item", "tok", None, Some("Bank")).unwrap();
+        let mut moved = txn("out", "2026-01-05", "out", 100.0);
+        moved["account_id"] = json!("savings");
+        moved["personal_finance_category"]["primary"] = json!("TRANSFER_OUT");
+        let f = Fetched {
+            accounts: ["acc", "savings"]
+                .map(|a| json!({"account_id": a, "name": a, "balances": {}}))
+                .to_vec(),
+            added: vec![moved, txn("in", "2026-01-05", "in", -100.0)],
+            cursor: "c".into(),
+            ..Fetched::default()
+        };
+        sync::apply(&mut conn, "item", f, "2026-03-01").unwrap();
+        let both = |conn: &Connection| (category(conn, "out"), category(conn, "in"));
+        let some = |a: &str, b: &str| (Some(a.to_string()), Some(b.to_string()));
+        assert_eq!(both(&conn), some("transfer", "transfer"));
+
+        write(&mut conn, &["add", "saving", "payee = 'out'"]).unwrap();
+        write(
+            &mut conn,
+            &["add", "moved", "category IN ('saving', 'transfer')"],
+        )
+        .unwrap();
+        assert_eq!(
+            both(&conn),
+            some("saving", "moved"),
+            "the older rule wins, and the newer one doesn't see its category"
+        );
+
+        notes::write(&mut conn, &["add", "--category", "gift", "A gift", "out"]).unwrap();
+        assert_eq!(both(&conn), some("gift", "moved"));
+        notes::write(&mut conn, &["edit", "1", "--category", ""]).unwrap();
+        assert_eq!(both(&conn), some("saving", "moved"));
+        write(&mut conn, &["delete", "1"]).unwrap();
+        write(&mut conn, &["delete", "2"]).unwrap();
+        assert_eq!(both(&conn), some("transfer", "transfer"));
+    }
+
+    #[test]
     fn a_bad_or_unsafe_condition_changes_nothing() {
         let mut conn = db::open_memory().unwrap();
         db::add_item(&mut conn, "item", "tok", None, Some("Bank")).unwrap();
@@ -307,10 +300,7 @@ mod tests {
             .query_row("SELECT count(*) FROM rules", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
-        conn.execute(
-            "INSERT INTO items (item_id, linked_at) VALUES ('ok', 'now')",
-            [],
-        )
-        .unwrap();
+        assert!(conn.is_autocommit());
+        write(&mut conn, &["add", "x", "payee like '%;%'"]).unwrap();
     }
 }
