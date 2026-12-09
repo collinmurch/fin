@@ -15,8 +15,9 @@ keeps its key in the Keychain.
 ## Setup
 
 1. **Get Plaid access.** Sign up at [dashboard.plaid.com](https://dashboard.plaid.com) and ask for
-   Production access to Transactions. Some banks, such as Chase, Bank of America, and Schwab, also
-   need the forms in the dashboard's compliance center.
+   Production access to Transactions, and to Investments if you want holdings. Some banks, such
+   as Chase, Bank of America, and Schwab, also need the forms in the dashboard's compliance
+   center.
 2. **Install fin** with [Rust](https://rustup.rs), then sign it:
    ```
    cargo install --locked --git https://github.com/collinmurch/fin
@@ -49,6 +50,7 @@ when it offers to replace your Plaid keys.
 |---|---|
 | `fin sync` | Get new transactions and today's balances |
 | `fin balances` | Show what each account holds |
+| `fin holdings` | Show the funds and stocks in each investment account |
 | `fin items` | Show your linked banks and any problems |
 | `fin sql "..."` | Run a read-only query (`--json` for full values) |
 | `fin schema` | Show the tables and views |
@@ -99,6 +101,19 @@ Start with `v_transactions` and `v_latest_balances`. Watch for these:
   has no pair.
 - Plaid's categories are guesses, and often wrong when money moves between people: a friend
   paying you back looks like income. Rules and notes fix that.
+
+### Investments
+
+For a brokerage, retirement, or other investment account, `v_transactions` has nothing; fin
+asks Plaid's Investments product instead. `v_holdings` shows what each account held at its last
+sync, with `value`, `cost_basis`, and `gain` for the whole position, and `holdings` keeps a copy
+from every day you synced. `v_investment_transactions` lists buys, sells, dividends, interest,
+and fees for up to two years back, with `flow` positive when cash comes into the account. Plaid
+reports a reversal as a new row of type `cancel` rather than removing the old one.
+
+A bank linked before fin used Investments has to agree to share it: when sync says so, run the
+`fin link --update` it prints. Plaid bills Investments separately for each linked bank that uses
+it, and fin uses it only for banks with investment accounts.
 
 ## Categories and rules
 
