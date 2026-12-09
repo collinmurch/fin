@@ -1,8 +1,8 @@
 # fin
 
-fin copies accounts, balances, and transactions from Plaid into an encrypted SQLite database on a
-Mac. The README explains it from the user's side; read it first. This file covers what the code
-doesn't show on its own: the rules fin keeps, and why.
+fin copies accounts, balances, transactions, and investment holdings from Plaid into an encrypted
+SQLite database on a Mac. The README explains it from the user's side; read it first. This file
+covers what the code doesn't show on its own: the rules fin keeps, and why.
 
 ## Rules
 
@@ -43,6 +43,11 @@ doesn't show on its own: the rules fin keeps, and why.
 - **Transfer matching was tuned on real data.** Its rules (a five-day window, one bank before
   two, app payments only with app deposits) each prevent false pairs seen in practice. Check any
   change the same way, and add a test for each case.
+- **Investments ride along with a bank's sync, but can't fail it.** Sync asks for them only
+  when a bank has an investment account, and saves an Investments error on the bank without
+  undoing its transactions. Holdings are kept per day, and `items.holdings_as_of` marks the
+  newest complete report: `v_holdings` shows only that day's rows, so a sold position drops out,
+  and a failed fetch leaves the last report showing.
 - **`transactions.raw` keeps Plaid's full JSON,** so new questions don't need a schema change or
   a resync.
 
@@ -50,5 +55,12 @@ doesn't show on its own: the rules fin keeps, and why.
 
 - Run `cargo test` and `cargo clippy --all-targets` before calling a change done. The one test
   that reaches Plaid is ignored by default; `cargo test -- --include-ignored` runs it.
-- Don't run fin against a real finance folder while developing. Every command there asks for
-  Touch ID, and `init` and `link` change the Keychain and need real bank logins.
+- Don't run a development build against a real finance folder. It would upgrade the schema
+  before the migration is released, and a released migration can't change. `init` changes the
+  Keychain, and `link` needs real bank logins, so only the user runs those.
+- To try a change on real data, use a copy. Copy `data/production.db` into an empty folder's
+  `data/`, and point `home` in `~/.config/fin/config.toml` at that folder for the test. Sign the
+  build with the installed fin's certificate (`codesign -dvv ~/.cargo/bin/fin` names it) so the
+  Keychain trusts it. Then run `target/release/fin`, and put `home` back afterward. The copy has
+  its own sync cursors, so the real database misses nothing. Don't override `HOME` instead:
+  macOS finds the login Keychain through it, so fin finds no key.

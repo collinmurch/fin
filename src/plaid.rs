@@ -108,6 +108,10 @@ impl Plaid {
 
     /// Returns (link_token, hosted_link_url). With an access token, Link opens in update mode
     /// to repair that item's login instead of adding a new one.
+    ///
+    /// Either way the user consents to Investments without it being required, so any bank can
+    /// still link; sync uses it only for items that have investment accounts, and an older item
+    /// gains the consent the next time it goes through update mode.
     pub fn link_token_create(&self, access_token: Option<&str>) -> Result<(String, String)> {
         let mut body = json!({
             "client_name": "finance",
@@ -115,6 +119,7 @@ impl Plaid {
             "country_codes": ["US"],
             "user": {"client_user_id": "self"},
             "hosted_link": {"url_lifetime_seconds": LINK_LIFETIME_SECS},
+            "additional_consented_products": ["investments"],
         });
         match access_token {
             Some(t) => body["access_token"] = json!(t),
@@ -195,6 +200,33 @@ impl Api for Plaid {
             body["cursor"] = json!(c);
         }
         self.post("/transactions/sync", &body, Retry::Yes)
+    }
+
+    fn investments_holdings(&self, access_token: &str) -> Result<Value> {
+        self.post(
+            "/investments/holdings/get",
+            &json!({"access_token": access_token}),
+            Retry::Yes,
+        )
+    }
+
+    fn investments_transactions(
+        &self,
+        access_token: &str,
+        start: &str,
+        end: &str,
+        offset: usize,
+    ) -> Result<Value> {
+        self.post(
+            "/investments/transactions/get",
+            &json!({
+                "access_token": access_token,
+                "start_date": start,
+                "end_date": end,
+                "options": {"count": PAGE_SIZE, "offset": offset},
+            }),
+            Retry::Yes,
+        )
     }
 }
 

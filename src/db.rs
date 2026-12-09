@@ -18,6 +18,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/4_categories.sql"),
     include_str!("migrations/5_cents.sql"),
     include_str!("migrations/6_derived.sql"),
+    include_str!("migrations/7_investments.sql"),
 ];
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 

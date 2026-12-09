@@ -31,6 +31,7 @@ usage: fin <command>
   sync                            pull accounts, balances, and transactions for every item
   items                           list linked institutions
   balances                        latest balance per account
+  holdings                        what each investment account holds, as of its last sync
   sql [--json] [QUERY]            run one read-only query (QUERY from stdin if omitted)
   schema                          print the tables and views
   check                           read every page of the database and report any damage
@@ -49,10 +50,13 @@ Notes record what Plaid can't know. They show up in v_transactions and v_notes.
 environment to use (`env`, production or sandbox), and how long one Touch ID keeps fin
 unlocked (`session`, such as \"1h\"; \"0\" asks every time). `fin init` writes it.";
 
+/// Errors that `fin link --update` fixes. Update mode also asks for consent to Investments,
+/// which an item linked before fin used it lacks.
 const REAUTH_CODES: &[&str] = &[
     "ITEM_LOGIN_REQUIRED",
     "PENDING_EXPIRATION",
     "PENDING_DISCONNECT",
+    "ADDITIONAL_CONSENT_REQUIRED",
 ];
 const SANDBOX_INSTITUTION: &str = "ins_109508";
 const CLIENT_ID: &str = "plaid.client_id";
@@ -96,6 +100,7 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
         ["sync"] => sync(&cfg()?),
         ["items"] => items(&cfg()?),
         ["balances"] => balances(&cfg()?),
+        ["holdings"] => holdings(&cfg()?),
         ["schema"] => schema(&cfg()?),
         ["check"] => check(&cfg()?),
         ["sql", rest @ ..] => {
@@ -351,6 +356,11 @@ fn sync(cfg: &Config) -> Result<ExitCode> {
         println!("No linked items; run `fin link`.");
     }
     let mut failed = false;
+    let reconnect = |e: &Error, item: &db::Item| {
+        if e.plaid_code().is_some_and(|c| REAUTH_CODES.contains(&c)) {
+            println!("  reconnect with: fin link --update {}", item.item_id);
+        }
+    };
     for (item, outcome) in outcomes {
         let label = item.label();
         match outcome {
@@ -366,14 +376,28 @@ fn sync(cfg: &Config) -> Result<ExitCode> {
                     Some(sync::HISTORY_COMPLETE) | None => println!(),
                     Some(s) => println!(" (Plaid is still pulling history: {s}; sync again later)"),
                 }
+                match &f.investments {
+                    None => {}
+                    Some(Ok(inv)) if inv.loading() => {
+                        println!("  investments: Plaid is still loading them; sync again later")
+                    }
+                    Some(Ok(inv)) => println!(
+                        "  investments: {} holdings, {} transactions",
+                        inv.holdings.as_ref().map_or(0, Vec::len),
+                        inv.transactions.as_ref().map_or(0, Vec::len)
+                    ),
+                    Some(Err(e)) => {
+                        failed = true;
+                        println!("  investments: {e}");
+                        reconnect(e, &item);
+                    }
+                }
             }
             sync::Outcome::Skipped => println!("{label}: another sync updated it first"),
             sync::Outcome::Failed(e) => {
                 failed = true;
                 println!("{label}: {e}");
-                if e.plaid_code().is_some_and(|c| REAUTH_CODES.contains(&c)) {
-                    println!("  reconnect with: fin link --update {}", item.item_id);
-                }
+                reconnect(&e, &item);
             }
         }
     }
@@ -411,6 +435,21 @@ fn balances(cfg: &Config) -> Result<ExitCode> {
                 CASE WHEN available IS NULL THEN NULL ELSE printf('%.2f', available) END AS available,
                 as_of
          FROM v_latest_balances ORDER BY institution, account",
+        &[],
+    )?;
+    output::table(&rows);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn holdings(cfg: &Config) -> Result<ExitCode> {
+    let conn = open_readonly(cfg)?;
+    let rows = output::query(
+        &conn,
+        "SELECT institution, account, ticker, security, quantity,
+                CASE WHEN value IS NULL THEN NULL ELSE printf('%.2f', value) END AS value,
+                CASE WHEN gain IS NULL THEN NULL ELSE printf('%.2f', gain) END AS gain,
+                as_of
+         FROM v_holdings ORDER BY institution, account, v_holdings.value DESC",
         &[],
     )?;
     output::table(&rows);
