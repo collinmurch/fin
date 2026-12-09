@@ -360,49 +360,75 @@ fn sync(cfg: &Config) -> Result<ExitCode> {
         println!("No linked items; run `fin link`.");
     }
     let mut failed = false;
-    let reconnect = |e: &Error, item: &db::Item| {
-        if e.plaid_code().is_some_and(|c| REAUTH_CODES.contains(&c)) {
-            println!("  reconnect with: fin link --update {}", item.item_id);
-        }
-    };
+    let mut rows = Vec::new();
     for (item, outcome) in outcomes {
-        let label = item.label();
-        match outcome {
-            sync::Outcome::Synced(f) => {
-                print!(
-                    "{label}: {} accounts, +{} ~{} -{} transactions",
-                    f.accounts.len(),
-                    f.added.len(),
-                    f.modified.len(),
-                    f.removed.len()
-                );
-                match f.status.as_deref() {
-                    Some(sync::HISTORY_COMPLETE) | None => println!(),
-                    Some(s) => println!(" (Plaid is still pulling history: {s}; sync again later)"),
+        let mut notes = Vec::new();
+        let reconnect = |e: &Error, notes: &mut Vec<String>| {
+            if e.plaid_code().is_some_and(|c| REAUTH_CODES.contains(&c)) {
+                notes.push(format!(
+                    "reconnect with: fin link --update {}",
+                    item.item_id
+                ));
+            }
+        };
+        let cells = match outcome {
+            sync::Outcome::Synced(f, changes) => {
+                if let Some(s) = f.status.as_deref().filter(|s| *s != sync::HISTORY_COMPLETE) {
+                    notes.push(format!(
+                        "Plaid is still pulling history ({s}); sync again later"
+                    ));
                 }
+                let mut holdings = String::new();
                 match &f.investments {
-                    None => {}
-                    Some(Ok(inv)) if inv.loading() => {
-                        println!("  investments: Plaid is still loading them; sync again later")
-                    }
-                    Some(Ok(inv)) => println!(
-                        "  investments: {} holdings, {} transactions",
-                        inv.holdings.as_ref().map_or(0, Vec::len),
-                        inv.transactions.as_ref().map_or(0, Vec::len)
-                    ),
+                    Some(Ok(inv)) if inv.loading() => notes
+                        .push("investments: Plaid is still loading them; sync again later".into()),
                     Some(Err(e)) => {
                         failed = true;
-                        println!("  investments: {e}");
-                        reconnect(e, &item);
+                        notes.push(format!("investments: {e}"));
+                        reconnect(e, &mut notes);
+                    }
+                    _ => {}
+                }
+                if let Some(h) = &changes.holdings {
+                    holdings = plural(h.positions, "holding");
+                    if let Some(n) = h.changed.filter(|n| *n > 0) {
+                        holdings.push_str(&format!(", {n} changed"));
                     }
                 }
+                let counts = [
+                    (f.added.len() + changes.new_investments, "new"),
+                    (f.modified.len(), "updated"),
+                    (f.removed.len(), "removed"),
+                ];
+                let what: Vec<String> = counts
+                    .iter()
+                    .filter(|(n, _)| *n > 0)
+                    .map(|(n, w)| format!("{n} {w}"))
+                    .collect();
+                let what = if what.is_empty() {
+                    "nothing new".into()
+                } else {
+                    what.join(", ")
+                };
+                vec![plural(f.accounts.len(), "account"), what, holdings]
             }
-            sync::Outcome::Skipped => println!("{label}: another sync updated it first"),
+            sync::Outcome::Skipped => vec!["another sync updated it first".into()],
             sync::Outcome::Failed(e) => {
                 failed = true;
-                println!("{label}: {e}");
-                reconnect(&e, &item);
+                notes.push(e.to_string());
+                reconnect(&e, &mut notes);
+                vec!["failed".into()]
             }
+        };
+        let mut row = vec![item.label().to_owned()];
+        row.extend(cells);
+        rows.push((row, notes));
+    }
+    let lines = output::columns(&rows.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>());
+    for (line, (_, notes)) in lines.iter().zip(&rows) {
+        println!("{line}");
+        for n in notes {
+            println!("  {n}");
         }
     }
     Ok(if failed {
@@ -410,6 +436,10 @@ fn sync(cfg: &Config) -> Result<ExitCode> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+fn plural(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
 fn items(cfg: &Config) -> Result<ExitCode> {
