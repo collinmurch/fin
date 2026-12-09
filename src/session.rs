@@ -1,15 +1,17 @@
 //! A session is a background `fin` that holds the database key for a while after one Touch ID,
 //! so later commands, including ones run inside a sandbox that can't show Touch ID, skip it.
-//! It listens on a Unix socket in the config folder and gives the key only to a process whose
-//! code signature meets its own designated requirement: the same certificate when fin is signed
-//! (see the README), or else the very same binary.
+//! It listens on a Unix socket in the config folder and gives the key only to the fin that
+//! started it: a process run from the same file, whose code signature meets the session's own
+//! designated requirement (the same certificate when fin is signed, see the README, or else the
+//! very same binary). A build elsewhere, even one signed with the same certificate, gets nothing
+//! and asks for Touch ID itself.
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -164,7 +166,7 @@ pub fn serve(seconds: &str, socket: &Path) -> Result<()> {
     let mut hex = Vec::with_capacity(64);
     std::io::stdin().take(64).read_to_end(&mut hex)?;
     let key = Key::from_hex(hex)?;
-    let me = own_requirement()?;
+    let me = Me::new()?;
 
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket)?;
@@ -194,7 +196,7 @@ pub fn serve(seconds: &str, socket: &Path) -> Result<()> {
         }
         match request[0] {
             LOCK => stop(socket),
-            GET_KEY if is_signed_like_me(&stream, &me) => {
+            GET_KEY if me.is(&stream) => {
                 let _ = stream.write_all(key.hex().as_bytes());
             }
             _ => {}
@@ -203,45 +205,61 @@ pub fn serve(seconds: &str, socket: &Path) -> Result<()> {
     Ok(())
 }
 
-fn own_requirement() -> Result<SecRequirement> {
-    unsafe extern "C" {
-        fn SecCodeCopyDesignatedRequirement(
-            code: *const std::ffi::c_void,
-            flags: u32,
-            requirement: *mut *const std::ffi::c_void,
-        ) -> i32;
-    }
-    let me =
-        SecCode::for_self(Flags::NONE).map_err(|e| Error::msg(format!("code signature: {e}")))?;
-    let mut requirement = std::ptr::null();
-    let status =
-        unsafe { SecCodeCopyDesignatedRequirement(me.as_CFTypeRef(), 0, &mut requirement) };
-    if status != 0 || requirement.is_null() {
-        return Err(Error::msg(format!("code signature: error {status}")));
-    }
-    Ok(unsafe { SecRequirement::wrap_under_create_rule(requirement as _) })
+/// What a process must match to get the key: this binary's file and signature.
+struct Me {
+    path: PathBuf,
+    requirement: SecRequirement,
 }
 
-/// Identifies the peer by its audit token rather than its pid, which could be reused.
-fn is_signed_like_me(stream: &UnixStream, me: &SecRequirement) -> bool {
-    let mut token = [0u8; 32];
-    let mut len = token.len() as libc::socklen_t;
-    let found = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_LOCAL,
-            libc::LOCAL_PEERTOKEN,
-            token.as_mut_ptr().cast(),
-            &mut len,
-        )
-    };
-    if found != 0 || len as usize != token.len() {
-        return false;
+impl Me {
+    fn new() -> Result<Me> {
+        unsafe extern "C" {
+            fn SecCodeCopyDesignatedRequirement(
+                code: *const std::ffi::c_void,
+                flags: u32,
+                requirement: *mut *const std::ffi::c_void,
+            ) -> i32;
+        }
+        let me = SecCode::for_self(Flags::NONE)
+            .map_err(|e| Error::msg(format!("code signature: {e}")))?;
+        let path = path_of(&me).ok_or_else(|| Error::msg("code signature: fin has no path"))?;
+        let mut requirement = std::ptr::null();
+        let status =
+            unsafe { SecCodeCopyDesignatedRequirement(me.as_CFTypeRef(), 0, &mut requirement) };
+        if status != 0 || requirement.is_null() {
+            return Err(Error::msg(format!("code signature: error {status}")));
+        }
+        let requirement = unsafe { SecRequirement::wrap_under_create_rule(requirement as _) };
+        Ok(Me { path, requirement })
     }
-    let token = CFData::from_buffer(&token);
-    let mut attrs = GuestAttributes::new();
-    attrs.set_audit_token(token.as_concrete_TypeRef());
-    SecCode::copy_guest_with_attribues(None, &attrs, Flags::NONE)
-        .and_then(|peer| peer.check_validity(Flags::NONE, me))
-        .is_ok()
+
+    /// Identifies the peer by its audit token rather than its pid, which could be reused.
+    fn is(&self, stream: &UnixStream) -> bool {
+        let mut token = [0u8; 32];
+        let mut len = token.len() as libc::socklen_t;
+        let found = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERTOKEN,
+                token.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if found != 0 || len as usize != token.len() {
+            return false;
+        }
+        let token = CFData::from_buffer(&token);
+        let mut attrs = GuestAttributes::new();
+        attrs.set_audit_token(token.as_concrete_TypeRef());
+        SecCode::copy_guest_with_attribues(None, &attrs, Flags::NONE)
+            .ok()
+            .filter(|peer| peer.check_validity(Flags::NONE, &self.requirement).is_ok())
+            .and_then(|peer| path_of(&peer))
+            .is_some_and(|path| path == self.path)
+    }
+}
+
+fn path_of(code: &SecCode) -> Option<PathBuf> {
+    code.path(Flags::NONE).ok()?.to_path()
 }

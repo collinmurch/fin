@@ -3,6 +3,7 @@ use serde_json::Value;
 
 use crate::db::{self, Item};
 use crate::error::{Error, Result};
+use crate::rules;
 
 pub const HISTORY_COMPLETE: &str = "HISTORICAL_UPDATE_COMPLETE";
 const MUTATION: &str = "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION";
@@ -127,7 +128,7 @@ pub fn run(conn: &mut Connection, api: &dyn Api, today: &str) -> Result<Vec<(Ite
             .iter()
             .any(|(_, o)| matches!(o, Outcome::Synced(_)))
         {
-            db::rebuild_derived(conn)?;
+            rules::warn(&db::rebuild_derived(conn)?);
         }
         Ok(outcomes)
     })
@@ -317,14 +318,24 @@ fn write(conn: &Connection, item_id: &str, f: &Fetched, as_of: &str) -> Result<b
         ])?;
     }
 
+    // A pull from the start lists every transaction Plaid still has, but not which pending ones
+    // are gone, so clear them; any still pending come back among the added.
+    if f.start.is_none() {
+        conn.execute(
+            "DELETE FROM transactions WHERE pending
+               AND account_id IN (SELECT account_id FROM accounts WHERE item_id = ?)",
+            [item_id],
+        )?;
+    }
+
     // Closed accounts can still have transactions; keep them rather than fail the item.
     let mut placeholder =
         conn.prepare("INSERT OR IGNORE INTO accounts (account_id, item_id) VALUES (?, ?)")?;
     let mut upsert_txn = conn.prepare(
         "INSERT OR REPLACE INTO transactions (transaction_id, account_id, date, authorized_date,
-           name, merchant_name, amount, currency, pending, category, category_detailed,
-           payment_channel, raw)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+           name, merchant_name, original_description, amount, currency, pending, category,
+           category_detailed, payment_channel, raw)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )?;
     for t in f.added.iter().chain(&f.modified) {
         let account_id = field(t, "account_id")?;
@@ -339,6 +350,7 @@ fn write(conn: &Connection, item_id: &str, f: &Fetched, as_of: &str) -> Result<b
             opt_str(t, "authorized_date"),
             opt_str(t, "name"),
             opt_str(t, "merchant_name"),
+            opt_str(t, "original_description"),
             amount,
             currency(t),
             t.get("pending").and_then(Value::as_bool).unwrap_or(false),
@@ -505,7 +517,7 @@ pub fn apply(conn: &mut Connection, item_id: &str, mut f: Fetched, as_of: &str) 
             write(c, item_id, &f, as_of)?,
             "item {item_id} is not active"
         );
-        db::rebuild_derived(c)
+        db::rebuild_derived(c).map(drop)
     })
 }
 
@@ -1077,6 +1089,38 @@ mod tests {
             ids, "loaded_late a b c",
             "history Plaid loaded late is kept"
         );
+    }
+
+    #[test]
+    fn a_pull_from_the_start_drops_pending_transactions_plaid_no_longer_lists() {
+        let mut conn = setup();
+        let pull = |added| Fetched {
+            added,
+            cursor: "c1".into(),
+            ..Default::default()
+        };
+        let first = vec![
+            txn("kept", 1.0, false),
+            txn("posted_since", 4.0, true),
+            txn("still_pending", 2.0, true),
+        ];
+        apply(&mut conn, "item1", pull(first), "2026-12-05").unwrap();
+        conn.execute("UPDATE items SET cursor = NULL", []).unwrap();
+
+        let mut posted = txn("posted", 4.0, false);
+        posted["original_description"] = json!("POS 1234 CORNER CAFE");
+        let again = vec![
+            txn("kept", 1.0, false),
+            txn("still_pending", 2.0, true),
+            posted,
+        ];
+        apply(&mut conn, "item1", pull(again), "2026-12-06").unwrap();
+        let rows: String = one(
+            &conn,
+            "SELECT group_concat(transaction_id || '=' || coalesce(description, ''), ' ')
+             FROM (SELECT * FROM v_transactions ORDER BY transaction_id)",
+        );
+        assert_eq!(rows, "kept= posted=POS 1234 CORNER CAFE still_pending=");
     }
 
     #[test]

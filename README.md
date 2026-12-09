@@ -55,6 +55,7 @@ when it offers to replace your Plaid keys.
 | `fin sql "..."` | Run a read-only query (`--json` for full values) |
 | `fin schema` | Show the tables and views |
 | `fin rules` / `fin notes` | Show your rules and notes (see below) |
+| `fin categories` | Show every category, yours first, and how many transactions have each |
 | `fin check` | Read the whole database and report any damage |
 | `fin link --update <item_id>` | Log back in to a bank when sync asks you to |
 | `fin unlink <item_id>` | Disconnect a bank; its history stays |
@@ -72,7 +73,9 @@ for an hour, so later commands don't ask. Set `session` in the config to change 
 ### Using fin from an AI agent's sandbox
 
 A sandbox can't show Touch ID, so run `fin unlock` in a terminal first; the agent's fin then uses
-that session. fin gives the key only to a program signed like itself, and never prints it.
+that session. The session gives the key only to the fin that started it: the same file, signed
+the same way. A build anywhere else, even one signed with your certificate, asks for Touch ID
+itself. fin never prints the key.
 
 The sandbox has to allow fin's socket. For Claude Code, add this to `.claude/settings.json` in
 your finance folder (or `~/.claude/settings.json`), with your own home folder in the path:
@@ -96,9 +99,12 @@ Start with `v_transactions` and `v_latest_balances`. Watch for these:
 - Pending transactions get replaced when they post, so leave them out of totals.
 - Money moved between your own accounts shows up twice, once leaving and once arriving. fin pairs
   the two sides: their category is `transfer`, `transfer_account` names the other account, and
-  `v_transfers` lists every pair. Leave both sides out of income and spending. The pairing is a
-  best guess from amounts, dates, and Plaid's categories, and a payment to a card fin can't see
-  has no pair.
+  `v_transfers` lists every pair. Leave both sides out of income and spending. Money sent to a
+  brokerage pairs with the deposit there, in `v_investment_transactions`. The pairing is a best
+  guess from amounts, dates, and Plaid's categories, and a payment to a card fin can't see has
+  no pair.
+- `month` is the month of the purchase (`authorized_date`, else `date`), and `description` is
+  the bank's own text for the transaction, before Plaid tidies it into `payee`.
 - Plaid's categories are guesses, and often wrong when money moves between people: a friend
   paying you back looks like income. Rules and notes fix that.
 
@@ -108,7 +114,8 @@ For a brokerage, retirement, or other investment account, `v_transactions` has n
 asks Plaid's Investments product instead. `v_holdings` shows what each account held at its last
 sync, with `value`, `cost_basis`, and `gain` for the whole position, and `holdings` keeps a copy
 from every day you synced. `v_investment_transactions` lists buys, sells, dividends, interest,
-and fees for up to two years back, with `flow` positive when cash comes into the account. Plaid
+and fees for up to two years back, with `flow` positive when cash comes into the account, and
+`transfer_account` set when the cash came from or went to one of your banks. Plaid
 reports a reversal as a new row of type `cancel` rather than removing the old one.
 
 A bank linked before fin used Investments has to agree to share it: when sync says so, run the
@@ -117,11 +124,15 @@ it, and fin uses it only for banks with investment accounts.
 
 ## Categories and rules
 
-Each transaction's `category` comes from the first of these that applies: a note on it, a rule, a
-transfer between your own accounts, or Plaid's guess.
+Each transaction's `category` comes from the first of these that applies: its note, a rule, a
+transfer between your own accounts, or Plaid's guess. `category_from` says which, and
+`fin categories` lists every category in use.
 
 A rule categorizes every transaction that matches a condition, including future ones. The
-condition is SQL over the columns of `v_transactions`:
+condition is SQL over the columns of `v_rule_input`: `payee`, `name`, `merchant_name`,
+`description`, `flow`, `date`, `month`, `account`, `institution`, `plaid_category`, and
+`transfer_id`, among others. It has no `category`, so no rule depends on another, and its
+columns never change, so a rule keeps working across updates.
 
 ```
 fin rule add rent \
@@ -129,9 +140,10 @@ fin rule add rent \
   --note "Rent; the Zelle is Sam's half"
 ```
 
-Try a condition first with `fin sql "select * from v_transactions where <condition>"`. Build it
-on `payee`, `flow`, and `plaid_category`, not `category`: rules can't see each other's
-categories. If two rules match the same transaction, the older one wins.
+Try a condition first with `fin sql "select * from v_rule_input where <condition>"`. If two rules
+match the same transaction, the older one wins; `fin rules` shows how many of each rule's matches
+an older rule or a note takes instead. A condition that stops working (or runs longer than two
+seconds) is skipped with a warning until you fix it, so it can't stop a sync.
 
 ## Notes
 
@@ -144,9 +156,9 @@ fin note show 1
 ```
 
 A note on one transaction explains it. A note on several groups them, such as a trip or a split
-bill, and `fin notes` shows their total. A note's category outranks any rule. A note with `--from`
-and `--to` dates and no transactions describes a stretch of time. Notes appear next to their
-transactions in `v_transactions`, and `fin help` lists the rest of the note commands.
+bill, and `fin notes` shows their net. A transaction belongs to at most one note, and a note's
+category outranks any rule. In `v_transactions`, `note_id` names a transaction's note; the text
+is in `v_notes`, once per note. `fin help` lists the rest of the note commands.
 
 ## Security and backups
 

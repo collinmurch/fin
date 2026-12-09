@@ -195,7 +195,11 @@ impl Api for Plaid {
     }
 
     fn transactions_sync(&self, access_token: &str, cursor: Option<&str>) -> Result<Value> {
-        let mut body = json!({"access_token": access_token, "count": PAGE_SIZE});
+        let mut body = json!({
+            "access_token": access_token,
+            "count": PAGE_SIZE,
+            "options": {"include_original_description": true},
+        });
         if let Some(c) = cursor {
             body["cursor"] = json!(c);
         }
