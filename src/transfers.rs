@@ -55,10 +55,10 @@ const CANDIDATES: &str = "
     JOIN accounts oa ON oa.account_id = o.account_id
     JOIN accounts ia ON ia.account_id = i.account_id
     WHERE o.amount > 0 AND NOT o.pending AND NOT i.pending
-      AND o.category IN ('TRANSFER_OUT', 'LOAN_PAYMENTS')
-      AND i.category IN ('TRANSFER_IN', 'LOAN_PAYMENTS')
-      AND (o.category_detailed IS NOT 'TRANSFER_OUT_TRANSFER_OUT_FROM_APPS'
-           OR i.category_detailed IS 'TRANSFER_IN_TRANSFER_IN_FROM_APPS')
+      AND o.plaid_category IN ('TRANSFER_OUT', 'LOAN_PAYMENTS')
+      AND i.plaid_category IN ('TRANSFER_IN', 'LOAN_PAYMENTS')
+      AND (o.plaid_detailed IS NOT 'TRANSFER_OUT_TRANSFER_OUT_FROM_APPS'
+           OR i.plaid_detailed IS 'TRANSFER_IN_TRANSFER_IN_FROM_APPS')
     UNION ALL
     SELECT o.transaction_id, i.investment_transaction_id,
            abs(julianday(i.date) - julianday(o.date)),
@@ -70,8 +70,8 @@ const CANDIDATES: &str = "
     JOIN accounts oa ON oa.account_id = o.account_id
     JOIN accounts ia ON ia.account_id = i.account_id
     WHERE o.amount > 0 AND NOT o.pending
-      AND o.category = 'TRANSFER_OUT'
-      AND o.category_detailed IS NOT 'TRANSFER_OUT_TRANSFER_OUT_FROM_APPS'
+      AND o.plaid_category = 'TRANSFER_OUT'
+      AND o.plaid_detailed IS NOT 'TRANSFER_OUT_TRANSFER_OUT_FROM_APPS'
       AND i.type IN ('cash', 'transfer')
       AND i.subtype IN ('deposit', 'contribution', 'transfer')
     UNION ALL
@@ -85,7 +85,7 @@ const CANDIDATES: &str = "
     JOIN accounts oa ON oa.account_id = o.account_id
     JOIN accounts ia ON ia.account_id = i.account_id
     WHERE o.amount > 0 AND NOT i.pending
-      AND i.category = 'TRANSFER_IN'
+      AND i.plaid_category = 'TRANSFER_IN'
       AND o.type IN ('cash', 'transfer')
       AND o.subtype IN ('withdrawal', 'distribution', 'transfer')
     ORDER BY between_banks, days, sent, out_id, in_id";

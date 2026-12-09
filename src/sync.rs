@@ -333,8 +333,8 @@ fn write(conn: &Connection, item_id: &str, f: &Fetched, as_of: &str) -> Result<b
         conn.prepare("INSERT OR IGNORE INTO accounts (account_id, item_id) VALUES (?, ?)")?;
     let mut upsert_txn = conn.prepare(
         "INSERT OR REPLACE INTO transactions (transaction_id, account_id, date, authorized_date,
-           name, merchant_name, original_description, amount, currency, pending, category,
-           category_detailed, payment_channel, raw)
+           name, merchant_name, original_description, amount, currency, pending,
+           plaid_category, plaid_detailed, payment_channel, raw)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )?;
     for t in f.added.iter().chain(&f.modified) {
