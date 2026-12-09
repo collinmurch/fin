@@ -10,15 +10,13 @@ use crate::output;
 pub const USAGE: &str = "\
   notes [--category NAME]         list notes, with how many transactions each covers and their net
   note show ID                    a note and its transactions
-  note add [--category NAME] [--from DATE] [--to DATE] TEXT [TXN_ID...]
-                                  write a note, attached to any number of transactions
-  note attach ID TXN_ID...        attach more transactions to a note
-  note detach ID TXN_ID...        detach transactions from a note
-  note edit ID [--category NAME] [--from DATE] [--to DATE] [TEXT]
-                                  change a note; an empty value clears a category or date
+  note add [--category NAME] TEXT [TXN_ID...]
+                                  write a note about one transaction, or a group of them
+  note attach ID TXN_ID...        add transactions to a note
+  note detach ID TXN_ID...        take transactions out of a note
+  note edit ID [--category NAME] [TEXT]
+                                  change a note; an empty --category clears it
   note delete ID                  delete a note (its transactions are untouched)";
-
-const FLAGS: &[&str] = &["--category", "--from", "--to"];
 
 /// A short description of a transaction as it looks now, kept with the link.
 fn seen_as(conn: &Connection, transaction_id: &str) -> Result<Option<String>> {
@@ -35,20 +33,29 @@ fn seen_as(conn: &Connection, transaction_id: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
-/// Attaches every id or none: an unknown id fails the whole call. Returns how many were new.
+/// Attaches every id or none: an unknown id, or one already in another note, fails the whole
+/// call, since a transaction belongs to at most one note. Returns how many were new.
 fn attach(conn: &Connection, id: i64, transaction_ids: &[&str]) -> Result<usize> {
     let mut seen = Vec::with_capacity(transaction_ids.len());
-    let mut unknown = Vec::new();
+    let mut problems = Vec::new();
     for t in transaction_ids {
-        match seen_as(conn, t)? {
-            Some(s) => seen.push((t, s)),
-            None => unknown.push(*t),
+        let other: Option<i64> = conn
+            .query_row(
+                "SELECT note_id FROM note_transactions WHERE transaction_id = ? AND note_id <> ?",
+                params![t, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match (seen_as(conn, t)?, other) {
+            (_, Some(other)) => problems.push(format!("{t} is in note {other}")),
+            (Some(s), None) => seen.push((t, s)),
+            (None, None) => problems.push(format!("no transaction with id {t}")),
         }
     }
-    if !unknown.is_empty() {
+    if !problems.is_empty() {
         return Err(Error::msg(format!(
-            "no transaction with id {}; nothing was changed",
-            unknown.join(", ")
+            "{}; nothing was changed",
+            problems.join(", ")
         )));
     }
     let mut insert = conn.prepare(
@@ -75,9 +82,7 @@ fn checked<T>(r: rusqlite::Result<T>) -> Result<T> {
         rusqlite::Error::SqliteFailure(f, _)
             if f.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
-            Error::msg(
-                "dates must be YYYY-MM-DD with --from on or before --to, and text can't be empty",
-            )
+            Error::msg("a note's text can't be empty")
         }
         _ => e.into(),
     })
@@ -91,28 +96,23 @@ fn usage() -> Error {
     Error::msg(format!("usage:\n{USAGE}"))
 }
 
-/// `fin note add|attach|detach|edit|delete`: every write to notes goes through here, and
-/// rebuilds `derived`, since a note's category outranks the rest.
+/// `fin note add|attach|detach|edit|delete`: every write to notes goes through here.
+/// v_transactions reads a note's category directly, so nothing derived needs rebuilding.
 pub fn write(conn: &mut Connection, args: &[&str]) -> Result<ExitCode> {
     let Some((&action, rest)) = args.split_first() else {
         return Err(usage());
     };
-    let a = Args::parse(rest, FLAGS)?;
-    let (category, from, to) = (a.get("--category"), a.get("--from"), a.get("--to"));
+    let a = Args::parse(rest, &["--category"])?;
+    let category = a.get("--category");
     let message = db::atomically(conn, |tx| {
         let message = match (action, a.words.as_slice()) {
             ("add", [body, txns @ ..]) => {
                 checked(tx.execute(
                     &format!(
-                        "INSERT INTO notes (body, category, starts, ends, created_at, updated_at)
-                         VALUES (?, ?, ?, ?, {NOW}, {NOW})"
+                        "INSERT INTO notes (body, category, created_at, updated_at)
+                         VALUES (?, ?, {NOW}, {NOW})"
                     ),
-                    params![
-                        body.trim(),
-                        blank_to_null(category),
-                        blank_to_null(from),
-                        blank_to_null(to)
-                    ],
+                    params![body.trim(), blank_to_null(category)],
                 ))?;
                 let id = tx.last_insert_rowid();
                 let n = attach(tx, id, txns)?;
@@ -144,13 +144,11 @@ pub fn write(conn: &mut Connection, args: &[&str]) -> Result<ExitCode> {
                         params![body.trim(), id],
                     ))?;
                 }
-                for (column, value) in [("category", category), ("starts", from), ("ends", to)] {
-                    if let Some(v) = value {
-                        checked(tx.execute(
-                            &format!("UPDATE notes SET {column} = ? WHERE note_id = ?"),
-                            params![blank_to_null(Some(v)), id],
-                        ))?;
-                    }
+                if category.is_some() {
+                    tx.execute(
+                        "UPDATE notes SET category = ? WHERE note_id = ?",
+                        params![blank_to_null(category), id],
+                    )?;
                 }
                 touch(tx, id)?;
                 format!("Note {id} updated.")
@@ -162,7 +160,6 @@ pub fn write(conn: &mut Connection, args: &[&str]) -> Result<ExitCode> {
             }
             _ => return Err(usage()),
         };
-        db::rebuild_derived(tx)?;
         Ok(message)
     })?;
     println!("{message}");
@@ -177,14 +174,13 @@ pub fn list(conn: &Connection, args: &[&str]) -> Result<ExitCode> {
     }
     let rows = output::query(
         conn,
-        "SELECT note_id AS id, category,
-                coalesce(starts, first_date) AS starts, coalesce(ends, last_date) AS ends,
+        "SELECT note_id AS id, category, first_date AS first, last_date AS last,
                 transactions AS txns, nullif(missing, 0) AS missing,
                 CASE WHEN flow IS NULL THEN NULL ELSE printf('%.2f', flow) END AS flow,
                 body
          FROM v_notes
          WHERE ?1 IS NULL OR category = ?1
-         ORDER BY coalesce(starts, first_date, created_at) DESC, note_id DESC",
+         ORDER BY coalesce(first_date, created_at) DESC, note_id DESC",
         &[&a.get("--category")],
     )?;
     output::table(&rows);
@@ -194,23 +190,16 @@ pub fn list(conn: &Connection, args: &[&str]) -> Result<ExitCode> {
 /// `fin note show ID`
 pub fn show(conn: &Connection, id: &str) -> Result<ExitCode> {
     let id = db::find(conn, "note", id)?;
-    let (body, category, starts, ends): (String, Option<String>, Option<String>, Option<String>) =
-        conn.query_row(
-            "SELECT body, category, starts, ends FROM notes WHERE note_id = ?",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
+    let (body, category, flow): (String, Option<String>, Option<f64>) = conn.query_row(
+        "SELECT body, category, flow FROM v_notes WHERE note_id = ?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
     println!(
-        "Note {id}{}",
-        category.map(|t| format!(" [{t}]")).unwrap_or_default()
+        "Note {id}{}{}",
+        category.map(|t| format!(" [{t}]")).unwrap_or_default(),
+        flow.map(|f| format!(", net {f:.2}")).unwrap_or_default()
     );
-    if starts.is_some() || ends.is_some() {
-        println!(
-            "{} to {}",
-            starts.as_deref().unwrap_or("..."),
-            ends.as_deref().unwrap_or("now")
-        );
-    }
     println!("{body}\n");
     let rows = output::query(
         conn,
@@ -279,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn a_note_groups_transactions_and_shows_inline() {
+    fn a_note_groups_transactions_and_sets_their_category() {
         let mut conn = setup();
         write(
             &mut conn,
@@ -300,16 +289,39 @@ mod tests {
         assert_eq!(
             one::<String>(
                 &conn,
-                "SELECT notes FROM v_transactions WHERE transaction_id = 'b'"
+                "SELECT note_id || ' ' || category || ' ' || category_from
+                 FROM v_transactions WHERE transaction_id = 'b'"
             ),
-            "January rent, half paid back"
+            "1 rent note"
         );
         assert_eq!(
             one::<i64>(
                 &conn,
-                "SELECT count(*) FROM v_transactions WHERE notes IS NULL"
+                "SELECT count(*) FROM v_transactions WHERE note_id IS NULL"
             ),
             1
+        );
+    }
+
+    #[test]
+    fn a_transaction_belongs_to_one_note() {
+        let mut conn = setup();
+        write(&mut conn, &["add", "first", "a"]).unwrap();
+        write(&mut conn, &["add", "second", "b"]).unwrap();
+        let err = write(&mut conn, &["attach", "2", "pend", "a"]).unwrap_err();
+        assert!(err.to_string().contains("a is in note 1"), "{err}");
+        assert!(write(&mut conn, &["add", "third", "a"]).is_err());
+        assert_eq!(one::<i64>(&conn, "SELECT count(*) FROM notes"), 2);
+        write(&mut conn, &["attach", "1", "a"]).unwrap();
+        write(&mut conn, &["detach", "1", "a"]).unwrap();
+        write(&mut conn, &["attach", "2", "a"]).unwrap();
+        assert_eq!(
+            one::<String>(
+                &conn,
+                "SELECT group_concat(transaction_id) FROM
+                   (SELECT transaction_id FROM note_transactions WHERE note_id = 2 ORDER BY 1)"
+            ),
+            "a,b"
         );
     }
 
@@ -348,33 +360,29 @@ mod tests {
     }
 
     #[test]
-    fn edit_validates_dates_and_clears_with_empty_values() {
+    fn edit_changes_text_and_clears_a_category_with_an_empty_value() {
         let mut conn = setup();
+        write(&mut conn, &["add", "--category=trip", "Ski weekend", "a"]).unwrap();
+        assert!(write(&mut conn, &["edit", "1", " "]).is_err());
         write(
             &mut conn,
-            &[
-                "add",
-                "--category=city",
-                "--from",
-                "2023-06-01",
-                "Lived in a city",
-            ],
+            &["edit", "1", "--category", "", "Ski weekend, cabin split"],
         )
         .unwrap();
-        assert!(write(&mut conn, &["edit", "1", "--to", "2023-01-01"]).is_err());
-        assert!(write(&mut conn, &["edit", "1", "--to", "June"]).is_err());
-        write(
-            &mut conn,
-            &["edit", "1", "--to", "2025-07-31", "--category", ""],
-        )
-        .unwrap();
-        let (category, ends): (Option<String>, String) = conn
-            .query_row("SELECT category, ends FROM notes", [], |r| {
+        let (category, body): (Option<String>, String) = conn
+            .query_row("SELECT category, body FROM notes", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .unwrap();
-        assert_eq!((category, ends.as_str()), (None, "2025-07-31"));
+        assert_eq!(
+            (category, body.as_str()),
+            (None, "Ski weekend, cabin split")
+        );
         write(&mut conn, &["delete", "1"]).unwrap();
         assert!(write(&mut conn, &["delete", "1"]).is_err());
+        assert_eq!(
+            one::<i64>(&conn, "SELECT count(*) FROM note_transactions"),
+            0
+        );
     }
 }

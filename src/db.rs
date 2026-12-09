@@ -19,6 +19,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/5_cents.sql"),
     include_str!("migrations/6_derived.sql"),
     include_str!("migrations/7_investments.sql"),
+    include_str!("migrations/8_groups.sql"),
 ];
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -123,7 +124,8 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             conn.execute_batch(migration)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        rebuild_derived(conn)
+        rules::warn(&rebuild_derived(conn)?);
+        Ok(())
     })
 }
 
@@ -199,20 +201,11 @@ pub fn atomically<T>(
     }
 }
 
-/// Recomputes `derived`, which says where each transaction's category comes from. Callers run
-/// it inside the transaction that changed transactions, notes, or rules, via `atomically`.
-/// Rules go last and see the rest, but not each other.
-pub fn rebuild_derived(conn: &mut Connection) -> Result<()> {
-    conn.execute_batch(
-        "DELETE FROM derived;
-         INSERT INTO derived (transaction_id, note_id)
-         SELECT nt.transaction_id, max(n.note_id)
-         FROM note_transactions nt
-         JOIN notes n USING (note_id)
-         JOIN transactions t USING (transaction_id)
-         WHERE n.category IS NOT NULL
-         GROUP BY nt.transaction_id;",
-    )?;
+/// Recomputes `derived`: transfer pairs, then the rules, which see the pairs. Callers run it
+/// inside the transaction that changed transactions or rules, via `atomically`. Returns the
+/// rules whose condition didn't run; the rest still apply.
+pub fn rebuild_derived(conn: &mut Connection) -> Result<Vec<rules::Broken>> {
+    conn.execute("DELETE FROM derived", [])?;
     transfers::rebuild(conn)?;
     rules::rebuild(conn)
 }
@@ -454,15 +447,15 @@ mod tests {
     fn old_databases_upgrade_in_place_even_when_opened_for_reading() {
         let path = old_database("upgrade", 1, "");
         let conn = open_readonly(&path, &Key::for_test('a')).unwrap();
-        let (notes, transfer, cents): (Option<String>, String, i64) = conn
+        let (note, transfer, cents): (Option<i64>, String, i64) = conn
             .query_row(
-                "SELECT notes, transfer_id, (SELECT cents FROM transactions WHERE transaction_id = 't')
+                "SELECT note_id, transfer_id, (SELECT cents FROM transactions WHERE transaction_id = 't')
                  FROM v_transactions WHERE transaction_id = 't'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!((notes, transfer.as_str(), cents), (None, "u", 150));
+        assert_eq!((note, transfer.as_str(), cents), (None, "u", 150));
         assert_eq!(raw_version(&path), SCHEMA_VERSION);
 
         let backup = path.with_extension("db.v1.bak");
@@ -492,7 +485,7 @@ mod tests {
         let conn = open_readonly(&path, &Key::for_test('a')).unwrap();
         let rows: Vec<(String, String, String)> = conn
             .prepare(
-                "SELECT category, transfer_id, coalesce(notes, '') FROM v_transactions
+                "SELECT category, transfer_id, category_from FROM v_transactions
                  ORDER BY transaction_id",
             )
             .unwrap()
@@ -501,8 +494,51 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         let row = |c: &str, x: &str, n: &str| (c.to_string(), x.to_string(), n.to_string());
-        assert_eq!(rows, [row("gift", "u", "A gift"), row("refund", "t", "")]);
+        assert_eq!(rows, [row("gift", "u", "note"), row("refund", "t", "rule")]);
         assert_eq!(raw_version(&path.with_extension("db.v4.bak")), 4);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn notes_become_groups_on_upgrade_and_keep_what_they_said() {
+        let path = old_database(
+            "groups",
+            7,
+            "UPDATE items SET cursor = 'c';
+             INSERT INTO notes (note_id, body, category, starts, ends, created_at, updated_at)
+             VALUES (1, 'Trip', NULL, '2026-01-01', '2026-01-09', 'now', 'now'),
+                    (2, 'Gift', 'gift', NULL, NULL, 'now', 'now'),
+                    (3, 'Later', NULL, NULL, '2026-02-01', 'now', 'now');
+             INSERT INTO note_transactions VALUES (1, 't', 'seen t'), (2, 't', 'seen t'),
+                                                  (3, 't', 'seen t'), (3, 'u', 'seen u');",
+        );
+        let conn = open_readonly(&path, &Key::for_test('a')).unwrap();
+        let all = |sql: &str| -> Vec<String> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            all("SELECT transaction_id || '=' || note_id FROM note_transactions ORDER BY 1"),
+            ["t=2", "u=3"],
+            "a transaction stays in the note whose category it showed"
+        );
+        assert_eq!(
+            all("SELECT body FROM notes ORDER BY note_id"),
+            [
+                "Trip\n(2026-01-01 to 2026-01-09)\nAlso covered, now in note 2: seen t",
+                "Gift",
+                "Later\n(... to 2026-02-01)\nAlso covered, now in note 2: seen t",
+            ]
+        );
+        assert_eq!(
+            all("SELECT coalesce(cursor, 'none') FROM items"),
+            ["none"],
+            "each item pulls its history again for original descriptions"
+        );
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

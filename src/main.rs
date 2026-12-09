@@ -34,16 +34,19 @@ usage: fin <command>
   holdings                        what each investment account holds, as of its last sync
   sql [--json] [QUERY]            run one read-only query (QUERY from stdin if omitted)
   schema                          print the tables and views
+  categories                      every category, yours first, with how many transactions have it
+                                  and what sets it: a note, a rule, a transfer, or Plaid
   check                           read every page of the database and report any damage
   unlink ITEM_ID                  remove an item at Plaid; its history stays
   unlock                          ask for Touch ID now, so commands that can't show it can run
   lock                            end the session before its time is up
 
-Every transaction has a category in v_transactions: a note's, else a rule's, else
-`transfer` for money between your own accounts, else Plaid's.
+Every transaction has a category in v_transactions: its note's, else a rule's, else
+`transfer` for money between your own accounts, else Plaid's; category_from says which.
 {rules}
 
-Notes record what Plaid can't know. They show up in v_transactions and v_notes.
+A note says what one transaction, or a group of them, was; a transaction is in at most one
+note. v_transactions.note_id names it, and v_notes has its text and net once.
 {notes}
 
 ~/.config/fin/config.toml says where your finance folder is (`home`), which Plaid
@@ -115,7 +118,8 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
         ["notes", rest @ ..] => notes::list(&open_readonly(&cfg()?)?, rest),
         ["note", "show", id] => notes::show(&open_readonly(&cfg()?)?, id),
         ["note", rest @ ..] => notes::write(&mut open_db(&cfg()?)?, rest),
-        ["rules"] => rules::list(&open_readonly(&cfg()?)?),
+        ["rules"] => rules::list(&mut open_readonly(&cfg()?)?),
+        ["categories"] => categories(&cfg()?),
         ["rule", rest @ ..] => rules::write(&mut open_db(&cfg()?)?, rest),
         ["unlock"] => session::unlock_command(&cfg()?).map(|()| ExitCode::SUCCESS),
         ["lock"] => session::lock_command(&cfg()?).map(|()| ExitCode::SUCCESS),
@@ -450,6 +454,26 @@ fn holdings(cfg: &Config) -> Result<ExitCode> {
                 CASE WHEN gain IS NULL THEN NULL ELSE printf('%.2f', gain) END AS gain,
                 as_of
          FROM v_holdings ORDER BY institution, account, v_holdings.value DESC",
+        &[],
+    )?;
+    output::table(&rows);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Categories from notes and rules count as yours even before any transaction has them.
+fn categories(cfg: &Config) -> Result<ExitCode> {
+    let conn = open_readonly(cfg)?;
+    let rows = output::query(
+        &conn,
+        "WITH used AS (SELECT category, category_from FROM v_transactions
+                       WHERE category IS NOT NULL
+                       UNION ALL SELECT category, NULL FROM notes WHERE category IS NOT NULL
+                       UNION ALL SELECT category, NULL FROM rules)
+         SELECT category, count(category_from) AS txns,
+                group_concat(DISTINCT category_from) AS set_by
+         FROM used
+         GROUP BY category
+         ORDER BY max(category_from IS NULL) DESC, txns DESC, category",
         &[],
     )?;
     output::table(&rows);

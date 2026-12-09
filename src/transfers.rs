@@ -12,9 +12,11 @@ const WINDOW_DAYS: i64 = 5;
 /// Plaid as a transfer or a loan payment, which keeps out coincidences such as a fare and a fee
 /// refund of the same amount. Money Plaid says went out through an app (Venmo and the like) is
 /// usually a payment to someone, funded from the bank; it pairs only with money that Plaid says
-/// came in from an app, as when the app's balance is cashed out. Each transaction joins at most
-/// one pair. Pairs within one bank come first, since those land at once, and then the closest
-/// dates, so a run of identical amounts pairs off in order.
+/// came in from an app, as when the app's balance is cashed out. A brokerage's side is an
+/// investment transaction that moves cash in or out of the account, such as a deposit or an IRA
+/// contribution. Each transaction joins at most one pair. Pairs within one bank come first, since
+/// those land at once, and then the closest dates, so a run of identical amounts pairs off in
+/// order.
 pub fn rebuild(conn: &Connection) -> Result<()> {
     let mut candidates = conn.prepare(CANDIDATES)?;
     let rows = candidates.query_map([WINDOW_DAYS], |r| {
@@ -38,24 +40,55 @@ pub fn rebuild(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Every possible pair, best first. `i.cents = -o.cents` looks up the opposite amount in
-/// `transactions_cents`; without that index this compares every pair of transactions.
-const CANDIDATES: &str = "SELECT o.transaction_id, i.transaction_id,
-                abs(julianday(i.date) - julianday(o.date)) AS days,
-                oa.item_id <> ia.item_id AS between_banks
-         FROM transactions o
-         JOIN transactions i
-           ON i.cents = -o.cents
-          AND i.account_id <> o.account_id
-          AND abs(julianday(i.date) - julianday(o.date)) <= ?1
-         JOIN accounts oa ON oa.account_id = o.account_id
-         JOIN accounts ia ON ia.account_id = i.account_id
-         WHERE o.amount > 0 AND NOT o.pending AND NOT i.pending
-           AND o.category IN ('TRANSFER_OUT', 'LOAN_PAYMENTS')
-           AND i.category IN ('TRANSFER_IN', 'LOAN_PAYMENTS')
-           AND (o.category_detailed IS NOT 'TRANSFER_OUT_TRANSFER_OUT_FROM_APPS'
-                OR i.category_detailed IS 'TRANSFER_IN_TRANSFER_IN_FROM_APPS')
-         ORDER BY between_banks, days, o.date, o.transaction_id, i.transaction_id";
+/// Every possible pair, best first: bank to bank, bank to brokerage, and brokerage to bank. Each
+/// looks up the opposite amount by index (`transactions_cents`, `investment_transactions_cents`);
+/// without one it would compare every pair of transactions.
+const CANDIDATES: &str = "
+    SELECT o.transaction_id AS out_id, i.transaction_id AS in_id,
+           abs(julianday(i.date) - julianday(o.date)) AS days,
+           oa.item_id <> ia.item_id AS between_banks, o.date AS sent
+    FROM transactions o
+    JOIN transactions i
+      ON i.cents = -o.cents
+     AND i.account_id <> o.account_id
+     AND abs(julianday(i.date) - julianday(o.date)) <= ?1
+    JOIN accounts oa ON oa.account_id = o.account_id
+    JOIN accounts ia ON ia.account_id = i.account_id
+    WHERE o.amount > 0 AND NOT o.pending AND NOT i.pending
+      AND o.category IN ('TRANSFER_OUT', 'LOAN_PAYMENTS')
+      AND i.category IN ('TRANSFER_IN', 'LOAN_PAYMENTS')
+      AND (o.category_detailed IS NOT 'TRANSFER_OUT_TRANSFER_OUT_FROM_APPS'
+           OR i.category_detailed IS 'TRANSFER_IN_TRANSFER_IN_FROM_APPS')
+    UNION ALL
+    SELECT o.transaction_id, i.investment_transaction_id,
+           abs(julianday(i.date) - julianday(o.date)),
+           oa.item_id <> ia.item_id, o.date
+    FROM transactions o
+    JOIN investment_transactions i
+      ON i.cents = -o.cents
+     AND abs(julianday(i.date) - julianday(o.date)) <= ?1
+    JOIN accounts oa ON oa.account_id = o.account_id
+    JOIN accounts ia ON ia.account_id = i.account_id
+    WHERE o.amount > 0 AND NOT o.pending
+      AND o.category = 'TRANSFER_OUT'
+      AND o.category_detailed IS NOT 'TRANSFER_OUT_TRANSFER_OUT_FROM_APPS'
+      AND i.type IN ('cash', 'transfer')
+      AND i.subtype IN ('deposit', 'contribution', 'transfer')
+    UNION ALL
+    SELECT o.investment_transaction_id, i.transaction_id,
+           abs(julianday(i.date) - julianday(o.date)),
+           oa.item_id <> ia.item_id, o.date
+    FROM investment_transactions o
+    JOIN transactions i
+      ON i.cents = -o.cents
+     AND abs(julianday(i.date) - julianday(o.date)) <= ?1
+    JOIN accounts oa ON oa.account_id = o.account_id
+    JOIN accounts ia ON ia.account_id = i.account_id
+    WHERE o.amount > 0 AND NOT i.pending
+      AND i.category = 'TRANSFER_IN'
+      AND o.type IN ('cash', 'transfer')
+      AND o.subtype IN ('withdrawal', 'distribution', 'transfer')
+    ORDER BY between_banks, days, sent, out_id, in_id";
 
 #[cfg(test)]
 mod tests {
@@ -227,7 +260,83 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         let plan = plan.join("; ");
-        assert!(plan.contains("transactions_cents"), "{plan}");
+        for index in [
+            "USING INDEX transactions_cents",
+            "investment_transactions_cents",
+        ] {
+            assert!(plan.contains(index), "{plan}");
+        }
+    }
+
+    fn inv_txn(id: &str, date: &str, amount: f64, subtype: &str) -> Value {
+        json!({
+            "investment_transaction_id": id, "account_id": "brokerage", "date": date,
+            "amount": amount, "type": "cash", "subtype": subtype, "name": id,
+        })
+    }
+
+    #[test]
+    fn money_moved_to_and_from_a_brokerage_pairs_with_its_cash_moves() {
+        let mut conn = setup(vec![
+            txn("to_broker", "checking", "2026-01-05", 500.0, "TRANSFER_OUT"),
+            txn(
+                "from_broker",
+                "checking",
+                "2026-01-12",
+                -200.0,
+                "TRANSFER_IN",
+            ),
+            txn("lookalike", "checking", "2026-01-20", 75.0, "TRANSFER_OUT"),
+        ]);
+        db::add_item(&mut conn, "broker", "tok", None, Some("Broker")).unwrap();
+        let f = Fetched {
+            accounts: vec![
+                json!({"account_id": "brokerage", "name": "brokerage", "type": "investment", "balances": {}}),
+            ],
+            cursor: "c".into(),
+            investments: Some(Ok(sync::Investments {
+                holdings: Some(vec![]),
+                transactions: Some(vec![
+                    inv_txn("deposit", "2026-01-06", -500.0, "deposit"),
+                    inv_txn("withdrawal", "2026-01-10", 200.0, "withdrawal"),
+                    inv_txn("dividend", "2026-01-20", -75.0, "dividend"),
+                ]),
+                securities: vec![],
+            })),
+            ..Fetched::default()
+        };
+        sync::apply(&mut conn, "broker", f, "2026-01-31").unwrap();
+        assert_eq!(
+            pairs(&conn),
+            vec![
+                pair("to_broker", "deposit"),
+                pair("withdrawal", "from_broker")
+            ]
+        );
+        let accounts: Vec<(String, Option<String>)> = conn
+            .prepare(
+                "SELECT transaction_id, transfer_account FROM v_transactions
+                 UNION ALL
+                 SELECT investment_transaction_id, transfer_account FROM v_investment_transactions
+                 ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let row = |id: &str, a: Option<&str>| (id.to_string(), a.map(String::from));
+        assert_eq!(
+            accounts,
+            [
+                row("deposit", Some("checking")),
+                row("dividend", None),
+                row("from_broker", Some("brokerage")),
+                row("lookalike", None),
+                row("to_broker", Some("brokerage")),
+                row("withdrawal", Some("checking")),
+            ]
+        );
     }
 
     #[test]
