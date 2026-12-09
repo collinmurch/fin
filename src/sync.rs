@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
@@ -59,8 +61,26 @@ impl Investments {
     }
 }
 
+/// What writing one item changed that the fetch alone can't say: Plaid returns every investment
+/// transaction and the whole holdings report each time, so what's new is worked out against the
+/// database.
+#[derive(Default, Debug, PartialEq)]
+pub struct Changes {
+    /// Investment transactions fin didn't have.
+    pub new_investments: usize,
+    /// None when no holdings report was written.
+    pub holdings: Option<HoldingsChange>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct HoldingsChange {
+    pub positions: usize,
+    /// Positions bought, sold, or resized since the previous report; None for an item's first.
+    pub changed: Option<usize>,
+}
+
 pub enum Outcome {
-    Synced(Fetched),
+    Synced(Box<Fetched>, Changes),
     /// Another sync wrote this item first, or it was unlinked meanwhile; nothing was written.
     Skipped,
     Failed(Error),
@@ -115,8 +135,8 @@ pub fn run(conn: &mut Connection, api: &dyn Api, today: &str) -> Result<Vec<(Ite
                 db::atomically(conn, |c| write(c, &item.item_id, &f, today)).map(|w| (w, f))
             });
             let outcome = match written {
-                Ok((true, f)) => Outcome::Synced(f),
-                Ok((false, _)) => Outcome::Skipped,
+                Ok((Some(changes), f)) => Outcome::Synced(Box::new(f), changes),
+                Ok((None, _)) => Outcome::Skipped,
                 Err(e) => {
                     db::set_error(conn, &item.item_id, Some(&e.to_string()))?;
                     Outcome::Failed(e)
@@ -126,7 +146,7 @@ pub fn run(conn: &mut Connection, api: &dyn Api, today: &str) -> Result<Vec<(Ite
         }
         if outcomes
             .iter()
-            .any(|(_, o)| matches!(o, Outcome::Synced(_)))
+            .any(|(_, o)| matches!(o, Outcome::Synced(..)))
         {
             rules::warn(&db::rebuild_derived(conn)?);
         }
@@ -271,9 +291,9 @@ fn currency(v: &Value) -> Option<&str> {
 }
 
 /// Writes one item's sync run: accounts, today's balances, transaction changes, and the new
-/// cursor. Returns false, having written nothing, if the item's cursor is no longer the one
+/// cursor. Returns None, having written nothing, if the item's cursor is no longer the one
 /// the run started from. The caller supplies the transaction and rebuilds derived tables.
-fn write(conn: &Connection, item_id: &str, f: &Fetched, as_of: &str) -> Result<bool> {
+fn write(conn: &Connection, item_id: &str, f: &Fetched, as_of: &str) -> Result<Option<Changes>> {
     let cursor: Option<Option<String>> = conn
         .query_row(
             "SELECT cursor FROM items WHERE item_id = ? AND removed_at IS NULL",
@@ -282,7 +302,7 @@ fn write(conn: &Connection, item_id: &str, f: &Fetched, as_of: &str) -> Result<b
         )
         .optional()?;
     if cursor.as_ref() != Some(&f.start) {
-        return Ok(false);
+        return Ok(None);
     }
 
     let mut upsert_account = conn.prepare(
@@ -378,13 +398,10 @@ fn write(conn: &Connection, item_id: &str, f: &Fetched, as_of: &str) -> Result<b
         delete.execute([id])?;
     }
 
-    let error = match &f.investments {
-        Some(Ok(inv)) => {
-            write_investments(conn, item_id, inv, as_of)?;
-            None
-        }
-        Some(Err(e)) => Some(format!("investments: {e}")),
-        None => None,
+    let (changes, error) = match &f.investments {
+        Some(Ok(inv)) => (write_investments(conn, item_id, inv, as_of)?, None),
+        Some(Err(e)) => (Changes::default(), Some(format!("investments: {e}"))),
+        None => (Changes::default(), None),
     };
     conn.execute(
         &format!(
@@ -395,17 +412,52 @@ fn write(conn: &Connection, item_id: &str, f: &Fetched, as_of: &str) -> Result<b
         ),
         params![f.cursor, f.status, error, item_id],
     )?;
-    Ok(true)
+    Ok(Some(changes))
+}
+
+/// Each position's quantity in an item's holdings report for one day.
+fn positions(
+    conn: &Connection,
+    item_id: &str,
+    as_of: &str,
+) -> Result<HashMap<(String, String), f64>> {
+    let mut stmt = conn.prepare(
+        "SELECT account_id, security_id, quantity FROM holdings
+         WHERE as_of = ?1 AND account_id IN (SELECT account_id FROM accounts WHERE item_id = ?2)",
+    )?;
+    let rows = stmt.query_map(params![as_of, item_id], |r| {
+        Ok(((r.get(0)?, r.get(1)?), r.get(2)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Positions in one report and not the other, or with a different quantity.
+fn changed(
+    before: &HashMap<(String, String), f64>,
+    after: &HashMap<(String, String), f64>,
+) -> usize {
+    let differs = |a: Option<&f64>, b: Option<&f64>| match (a, b) {
+        (Some(a), Some(b)) => (a - b).abs() > 1e-9,
+        _ => true,
+    };
+    let gone = before.keys().filter(|k| !after.contains_key(*k)).count();
+    after
+        .iter()
+        .filter(|(k, q)| differs(before.get(*k), Some(q)))
+        .count()
+        + gone
 }
 
 /// Writes one item's securities, today's holdings, and new investment transactions. Today's
 /// holdings replace any written earlier today, so a position sold since then disappears.
+/// Holdings changes are counted against the previous report, even one from earlier today.
 fn write_investments(
     conn: &Connection,
     item_id: &str,
     inv: &Investments,
     as_of: &str,
-) -> Result<()> {
+) -> Result<Changes> {
+    let mut changes = Changes::default();
     let mut security = conn.prepare(
         "INSERT INTO securities (security_id, name, ticker, type, is_cash_equivalent,
            close_price, close_price_as_of, currency, raw)
@@ -437,6 +489,15 @@ fn write_investments(
         conn.prepare("INSERT OR IGNORE INTO accounts (account_id, item_id) VALUES (?, ?)")?;
 
     if let Some(holdings) = &inv.holdings {
+        let previous: Option<String> = conn.query_row(
+            "SELECT holdings_as_of FROM items WHERE item_id = ?",
+            [item_id],
+            |r| r.get(0),
+        )?;
+        let before = match &previous {
+            Some(day) => Some(positions(conn, item_id, day)?),
+            None => None,
+        };
         conn.execute(
             "DELETE FROM holdings WHERE as_of = ?1
                AND account_id IN (SELECT account_id FROM accounts WHERE item_id = ?2)",
@@ -474,6 +535,11 @@ fn write_investments(
             "UPDATE items SET holdings_as_of = ? WHERE item_id = ?",
             params![as_of, item_id],
         )?;
+        let after = positions(conn, item_id, as_of)?;
+        changes.holdings = Some(HoldingsChange {
+            positions: after.len(),
+            changed: before.map(|b| changed(&b, &after)),
+        });
     }
 
     let mut txn = conn.prepare(
@@ -481,7 +547,13 @@ fn write_investments(
            security_id, date, name, type, subtype, quantity, price, amount, fees, currency, raw)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )?;
+    let mut known =
+        conn.prepare("SELECT 1 FROM investment_transactions WHERE investment_transaction_id = ?")?;
     for t in inv.transactions.iter().flatten() {
+        let id = field(t, "investment_transaction_id")?;
+        if !known.exists([&id])? {
+            changes.new_investments += 1;
+        }
         let account_id = field(t, "account_id")?;
         let security_id = opt_str(t, "security_id");
         placeholder_account.execute(params![account_id, item_id])?;
@@ -489,7 +561,7 @@ fn write_investments(
             placeholder_security.execute([id])?;
         }
         txn.execute(params![
-            field(t, "investment_transaction_id")?,
+            id,
             account_id,
             security_id,
             field(t, "date")?,
@@ -505,7 +577,7 @@ fn write_investments(
             t.to_string(),
         ])?;
     }
-    Ok(())
+    Ok(changes)
 }
 
 /// For tests elsewhere: writes `f` as the next run for `item_id`, as `run` would.
@@ -514,7 +586,7 @@ pub fn apply(conn: &mut Connection, item_id: &str, mut f: Fetched, as_of: &str) 
     f.start = db::item(conn, item_id)?.and_then(|i| i.cursor);
     db::atomically(conn, |c| {
         assert!(
-            write(c, item_id, &f, as_of)?,
+            write(c, item_id, &f, as_of)?.is_some(),
             "item {item_id} is not active"
         );
         db::rebuild_derived(c).map(drop)
@@ -782,7 +854,7 @@ mod tests {
         ]);
 
         let outcomes = sync(&mut conn, &api, "2026-12-05");
-        assert!(matches!(&outcomes[0].1, Outcome::Synced(f) if f.added.len() == 2));
+        assert!(matches!(&outcomes[0].1, Outcome::Synced(f, _) if f.added.len() == 2));
         assert_eq!(cursor(&conn).as_deref(), Some("c2"));
         assert_eq!(one::<i64>(&conn, "SELECT count(*) FROM transactions"), 2);
         assert_eq!(*api.account_calls.lock().unwrap(), 1);
@@ -862,7 +934,7 @@ mod tests {
         let outcomes = sync(&mut conn, &api, "2026-12-05");
         let states: Vec<(&str, bool)> = outcomes
             .iter()
-            .map(|(i, o)| (i.item_id.as_str(), matches!(o, Outcome::Synced(_))))
+            .map(|(i, o)| (i.item_id.as_str(), matches!(o, Outcome::Synced(..))))
             .collect();
         assert_eq!(
             states,
@@ -891,13 +963,19 @@ mod tests {
         sync(&mut conn, &api, "2026-12-05");
         assert_eq!(cursor(&conn).as_deref(), Some("c1"));
         let wrote = db::atomically(&mut conn, |c| write(c, "item1", &late, "2026-12-05"));
-        assert!(!wrote.unwrap(), "a run from an older cursor must not write");
+        assert!(
+            wrote.unwrap().is_none(),
+            "a run from an older cursor must not write"
+        );
 
         let mut gone = setup();
         let early = fetch(&api, "tok", None).unwrap();
         db::remove_item(&mut gone, "item1").unwrap();
         let wrote = db::atomically(&mut gone, |c| write(c, "item1", &early, "2026-12-05"));
-        assert!(!wrote.unwrap(), "an unlinked item must not be written");
+        assert!(
+            wrote.unwrap().is_none(),
+            "an unlinked item must not be written"
+        );
         assert_eq!(one::<i64>(&gone, "SELECT count(*) FROM transactions"), 0);
     }
 
@@ -910,7 +988,7 @@ mod tests {
             page(vec![txn("a", 1.0, false)], vec![], &[], "c1", false),
         )]);
         let outcomes = sync(&mut conn, &api, "2026-12-05");
-        assert!(matches!(outcomes[0].1, Outcome::Synced(_)));
+        assert!(matches!(outcomes[0].1, Outcome::Synced(..)));
         assert!(matches!(&outcomes[1].1, Outcome::Failed(e) if e.to_string().contains("amount")));
         let ids: String = one(
             &conn,
@@ -938,7 +1016,7 @@ mod tests {
         let mut conn = setup();
         let api = Fake::new(vec![(None, page(vec![], vec![], &[], "c1", false))]);
         let outcomes = sync(&mut conn, &api, "2026-12-05");
-        assert!(matches!(&outcomes[0].1, Outcome::Synced(f) if f.investments.is_none()));
+        assert!(matches!(&outcomes[0].1, Outcome::Synced(f, _) if f.investments.is_none()));
         assert!(api.inv_calls.lock().unwrap().is_empty());
     }
 
@@ -980,6 +1058,60 @@ mod tests {
     }
 
     #[test]
+    fn sync_reports_new_investment_transactions_and_changed_positions() {
+        let mut conn = investing_setup();
+        let changes = |o: Vec<(Item, Outcome)>| match o.into_iter().next().unwrap().1 {
+            Outcome::Synced(_, c) => c,
+            _ => panic!("item didn't sync"),
+        };
+        let api = Fake::investing(
+            vec![holding("s1", 3.0), holding("s1", 2.0), holding("s2", 4.0)],
+            vec![inv_txn("i1", "2026-12-01", -1.0)],
+        );
+        assert_eq!(
+            changes(sync(&mut conn, &api, "2026-12-05")),
+            Changes {
+                new_investments: 1,
+                holdings: Some(HoldingsChange {
+                    positions: 2,
+                    changed: None
+                }),
+            },
+            "a first report has nothing to compare with"
+        );
+        assert_eq!(
+            changes(sync(&mut conn, &api, "2026-12-06")),
+            Changes {
+                new_investments: 0,
+                holdings: Some(HoldingsChange {
+                    positions: 2,
+                    changed: Some(0)
+                }),
+            },
+            "the same report again changes nothing, though Plaid sends it all"
+        );
+
+        let api = Fake::investing(
+            vec![holding("s1", 6.0)],
+            vec![
+                inv_txn("i1", "2026-12-01", -1.0),
+                inv_txn("i2", "2026-12-06", -2.0),
+            ],
+        );
+        assert_eq!(
+            changes(sync(&mut conn, &api, "2026-12-06")),
+            Changes {
+                new_investments: 1,
+                holdings: Some(HoldingsChange {
+                    positions: 1,
+                    changed: Some(2)
+                }),
+            },
+            "a bought and a sold position, against the report from earlier the same day"
+        );
+    }
+
+    #[test]
     fn a_failed_investments_fetch_keeps_the_last_holdings_and_records_the_error() {
         let mut conn = investing_setup();
         let api = Fake::investing(vec![holding("s1", 1.0)], vec![]);
@@ -988,7 +1120,7 @@ mod tests {
         *api.holdings.lock().unwrap() = Err("ADDITIONAL_CONSENT_REQUIRED");
         let outcomes = sync(&mut conn, &api, "2026-12-06");
         assert!(
-            matches!(&outcomes[0].1, Outcome::Synced(f) if matches!(f.investments, Some(Err(_))))
+            matches!(&outcomes[0].1, Outcome::Synced(f, _) if matches!(f.investments, Some(Err(_))))
         );
         assert_eq!(holdings(&conn).len(), 1);
         assert_eq!(
@@ -1037,7 +1169,7 @@ mod tests {
         let api = Fake::investing(vec![], vec![]);
         *api.holdings.lock().unwrap() = Err(NOT_READY);
         let outcomes = sync(&mut conn, &api, "2026-12-05");
-        assert!(matches!(&outcomes[0].1, Outcome::Synced(f)
+        assert!(matches!(&outcomes[0].1, Outcome::Synced(f, _)
             if matches!(&f.investments, Some(Ok(inv)) if inv.loading())));
         assert_eq!(
             one::<Option<String>>(&conn, "SELECT holdings_as_of FROM items"),

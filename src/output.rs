@@ -47,6 +47,29 @@ fn clip(s: String) -> String {
     out
 }
 
+/// Lines of left-aligned columns three spaces apart, for rows that may be shorter than others.
+pub fn columns(rows: &[Vec<String>]) -> Vec<String> {
+    let mut width = Vec::new();
+    for row in rows {
+        for (i, c) in row.iter().enumerate() {
+            if width.len() <= i {
+                width.push(0);
+            }
+            width[i] = width[i].max(c.chars().count());
+        }
+    }
+    rows.iter()
+        .map(|row| {
+            let line: Vec<String> = row
+                .iter()
+                .enumerate()
+                .map(|(i, c)| format!("{c:<w$}", w = width[i]))
+                .collect();
+            line.join("   ").trim_end().to_owned()
+        })
+        .collect()
+}
+
 /// Aligned columns; numbers right-aligned; values longer than 60 characters are clipped
 /// (use JSON output for full values).
 pub fn table(r: &Rows) {
@@ -128,4 +151,26 @@ pub fn json(r: &Rows) {
     let _ = serde_json::to_writer_pretty(&mut out, &rows);
     let _ = writeln!(out);
     let _ = out.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_line_up_and_short_rows_leave_no_trailing_space() {
+        let row = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            columns(&[
+                row(&["Vanguard", "3 accounts", "nothing new", "13 holdings"]),
+                row(&["U.S. Bank", "1 account", "2 new", ""]),
+                row(&["Bank", "failed"]),
+            ]),
+            [
+                "Vanguard    3 accounts   nothing new   13 holdings",
+                "U.S. Bank   1 account    2 new",
+                "Bank        failed",
+            ]
+        );
+    }
 }
