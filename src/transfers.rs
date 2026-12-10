@@ -268,6 +268,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn listing_transfers_looks_each_side_up_by_key() {
+        let conn = setup(vec![]);
+        let plan: Vec<String> = conn
+            .prepare("EXPLAIN QUERY PLAN SELECT * FROM v_transfers")
+            .unwrap()
+            .query_map([], |r| r.get("detail"))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let scans: Vec<_> = plan
+            .iter()
+            .filter(|d| d.starts_with("SCAN") || d.starts_with("MATERIALIZE"))
+            .collect();
+        assert!(scans.iter().all(|d| d.starts_with("SCAN d")), "{plan:?}");
+    }
+
     fn inv_txn(id: &str, date: &str, amount: f64, subtype: &str) -> Value {
         json!({
             "investment_transaction_id": id, "account_id": "brokerage", "date": date,

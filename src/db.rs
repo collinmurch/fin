@@ -21,6 +21,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/7_investments.sql"),
     include_str!("migrations/8_groups.sql"),
     include_str!("migrations/9_plaid_category.sql"),
+    include_str!("migrations/10_exact_views.sql"),
 ];
 const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -654,6 +655,13 @@ mod tests {
         ] {
             conn.prepare(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
+        // VACUUM INTO writes even on a read-only connection; only the authorizer, refusing the
+        // ATTACH it runs inside, stops it.
+        let copy = path.with_extension("copy");
+        for sql in ["VACUUM", &format!("VACUUM INTO '{}'", copy.display())] {
+            assert!(conn.execute_batch(sql).is_err(), "allowed: {sql}");
+        }
+        assert!(!copy.exists());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
